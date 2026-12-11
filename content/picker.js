@@ -921,19 +921,28 @@
       };
     }
 
-    const res = await chrome.runtime.sendMessage({
-      type: "PIN_COMMIT_TARGET",
-      tabID: state.tabID,
-      payload,
-      localStorage: snapshotStorage(window.localStorage),
-      sessionStorage: snapshotStorage(window.sessionStorage),
-      relatedOrigins: collectRelatedOrigins()
-    });
+    let res = null;
+    let sendFailed = false;
+    try {
+      res = await chrome.runtime.sendMessage({
+        type: "PIN_COMMIT_TARGET",
+        tabID: state.tabID,
+        payload,
+        localStorage: snapshotStorage(window.localStorage),
+        sessionStorage: snapshotStorage(window.sessionStorage),
+        relatedOrigins: collectRelatedOrigins()
+      });
+    } catch {
+      sendFailed = true;
+    }
 
     if (res && res.ok) {
       // 钉住消息先发出去，再发镜像快照：主应用收到快照时卡片多半已经建好（没建好也会先存着）。
       if (payload.mirrorID) window.__peekPinMirror.start(payload.mirrorID, anchorElement, selector);
       stopPicker(true);
+    } else {
+      // sendMessage 异常（例如 SW 被回收）时再通知后台清一次选区记录；明确收到 ok=false 时后台已清完并弹提示。
+      stopPicker(sendFailed);
     }
   }
 
@@ -1116,7 +1125,7 @@
     if (notifyBackground) {
       const message = { type: "PIN_PICK_CANCELLED" };
       if (pickID) message.pickID = pickID;
-      void chrome.runtime.sendMessage(message);
+      void Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => {});
     }
   }
 

@@ -150,5 +150,129 @@
   "kind_page": {
     "message": "Whole Page",
     "description": "Element type shown on the selection label"
+  },
+  "popupStatusChecking": {
+    "message": "Checking…",
+    "description": "Status pill while probing native host"
+  },
+  "popupStatusConnected": {
+    "message": "Connected",
+    "description": "Status pill when connected to desktop app"
+  },
+  "popupStatusOffline": {
+    "message": "Not running",
+    "description": "Status pill when desktop app is not running"
+  },
+  "popupStatusMissing": {
+    "message": "Not installed",
+    "description": "Status pill when desktop app is not detected"
+  },
+  "popupMissingTitle": {
+    "message": "PeekPin desktop app not found",
+    "description": "Popup heading when native host is not installed"
+  },
+  "popupMissingBody": {
+    "message": "Install and open the PeekPin macOS app once, and this extension will connect automatically.",
+    "description": "Popup description when native host is not installed"
+  },
+  "popupForbiddenTitle": {
+    "message": "Can’t connect to PeekPin",
+    "description": "Popup heading when native host rejects extension ID"
+  },
+  "popupForbiddenBody": {
+    "message": "Your PeekPin desktop app didn’t accept this extension. Update PeekPin from the website and open it again.",
+    "description": "Popup description when native host rejects extension ID"
+  },
+  "popupOfflineTitle": {
+    "message": "PeekPin is not running",
+    "description": "Popup heading when desktop app is installed but stopped"
+  },
+  "popupOfflineBody": {
+    "message": "Open the PeekPin desktop app to select any element on this page and pin it to your desktop.",
+    "description": "Popup description when desktop app is stopped"
+  },
+  "popupRestrictedTitle": {
+    "message": "Can’t select on this page",
+    "description": "Popup heading on restricted browser pages"
+  },
+  "popupRestrictedBody": {
+    "message": "Browser internal pages and store pages are restricted. Switch to a regular web page to pin elements.",
+    "description": "Popup description on restricted browser pages"
+  },
+  "popupConnectedTitle": {
+    "message": "Ready to pin",
+    "description": "Popup heading when connected on an injectable web page"
+  },
+  "popupConnectedBody": {
+    "message": "Select any element on this page and pin it as a live desktop card.",
+    "description": "Popup description when connected on an injectable web page"
+  },
+  "popupBtnOpenApp": {
+    "message": "Open PeekPin",
+    "description": "Primary button to launch the desktop app"
+  },
+  "popupBtnOpening": {
+    "message": "Opening PeekPin…",
+    "description": "Button label while launching the desktop app"
+  },
+  "popupBtnDownload": {
+    "message": "Download from Website",
+    "description": "Button to open the PeekPin website"
+  },
+  "popupBtnRetry": {
+    "message": "Already installed? Retry",
+    "description": "Secondary button to retry connecting to desktop app"
+  },
+  "popupBtnChecking": {
+    "message": "Connecting…",
+    "description": "Button label while retrying connection"
+  },
+  "popupBtnStartPick": {
+    "message": "Select Page Element",
+    "description": "Primary button to start element selection"
+  },
+  "popupLaunchFailed": {
+    "message": "Couldn’t start PeekPin. Make sure the desktop app is installed.",
+    "description": "Inline hint when launching PeekPin fails"
+  },
+  "noticeMissingTitle": {
+    "message": "PeekPin desktop app not found",
+    "description": "In-page notice title when desktop app is not installed"
+  },
+  "noticeMissingBody": {
+    "message": "Install and open PeekPin on macOS to pin web elements.",
+    "description": "In-page notice body when desktop app is not installed"
+  },
+  "noticeOfflineTitle": {
+    "message": "Couldn’t connect to PeekPin",
+    "description": "In-page notice title when desktop app is offline"
+  },
+  "noticeOfflineBody": {
+    "message": "Open PeekPin to finish pinning, or download it from the website.",
+    "description": "In-page notice body when desktop app is offline"
+  },
+  "noticeForbiddenTitle": {
+    "message": "PeekPin rejected this extension",
+    "description": "In-page notice title when native host forbids extension"
+  },
+  "noticeForbiddenBody": {
+    "message": "Update PeekPin from the website and reopen it.",
+    "description": "In-page notice body when native host forbids extension"
+  },
+  "noticeBtnOpen": {
+    "message": "Open PeekPin",
+    "description": "In-page notice button to launch desktop app"
+  },
+  "noticeBtnDownload": {
+    "message": "Download",
+    "description": "In-page notice button to open PeekPin website"
+  },
+  "noticeBtnRetry": {
+    "message": "Retry",
+    "description": "In-page notice button to retry connection"
+  },
+  "noticeBtnClose": {
+    "message": "Close",
+    "description": "Accessible label for closing the in-page notice"
   }
 }

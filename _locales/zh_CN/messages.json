@@ -150,5 +150,129 @@
   "kind_page": {
     "message": "整页",
     "description": "Element type shown on the selection label"
+  },
+  "popupStatusChecking": {
+    "message": "正在检查…",
+    "description": "Status pill while probing native host"
+  },
+  "popupStatusConnected": {
+    "message": "已连接",
+    "description": "Status pill when connected to desktop app"
+  },
+  "popupStatusOffline": {
+    "message": "未运行",
+    "description": "Status pill when desktop app is not running"
+  },
+  "popupStatusMissing": {
+    "message": "未安装",
+    "description": "Status pill when desktop app is not detected"
+  },
+  "popupMissingTitle": {
+    "message": "未检测到 PeekPin 桌面端",
+    "description": "Popup heading when native host is not installed"
+  },
+  "popupMissingBody": {
+    "message": "请先安装并打开一次 PeekPin 桌面端，扩展会自动连接。",
+    "description": "Popup description when native host is not installed"
+  },
+  "popupForbiddenTitle": {
+    "message": "无法连接到 PeekPin",
+    "description": "Popup heading when native host rejects extension ID"
+  },
+  "popupForbiddenBody": {
+    "message": "当前 PeekPin 桌面端未授权此扩展。请前往官网更新 PeekPin 后重新打开。",
+    "description": "Popup description when native host rejects extension ID"
+  },
+  "popupOfflineTitle": {
+    "message": "PeekPin 桌面端未运行",
+    "description": "Popup heading when desktop app is installed but stopped"
+  },
+  "popupOfflineBody": {
+    "message": "打开 PeekPin 桌面端后，即可选取网页元素钉到桌面。",
+    "description": "Popup description when desktop app is stopped"
+  },
+  "popupRestrictedTitle": {
+    "message": "当前页面无法选取元素",
+    "description": "Popup heading on restricted browser pages"
+  },
+  "popupRestrictedBody": {
+    "message": "浏览器内置页和应用商店受系统限制，请切换到普通网页后再使用。",
+    "description": "Popup description on restricted browser pages"
+  },
+  "popupConnectedTitle": {
+    "message": "已准备好钉住网页元素",
+    "description": "Popup heading when connected on an injectable web page"
+  },
+  "popupConnectedBody": {
+    "message": "选中当前网页的任意元素，钉成可交互的实时桌面卡片。",
+    "description": "Popup description when connected on an injectable web page"
+  },
+  "popupBtnOpenApp": {
+    "message": "打开 PeekPin",
+    "description": "Primary button to launch the desktop app"
+  },
+  "popupBtnOpening": {
+    "message": "正在打开 PeekPin…",
+    "description": "Button label while launching the desktop app"
+  },
+  "popupBtnDownload": {
+    "message": "前往官网下载",
+    "description": "Button to open the PeekPin website"
+  },
+  "popupBtnRetry": {
+    "message": "已安装？重试连接",
+    "description": "Secondary button to retry connecting to desktop app"
+  },
+  "popupBtnChecking": {
+    "message": "正在连接…",
+    "description": "Button label while retrying connection"
+  },
+  "popupBtnStartPick": {
+    "message": "开始选取元素",
+    "description": "Primary button to start element selection"
+  },
+  "popupLaunchFailed": {
+    "message": "未能启动 PeekPin，请确认已安装桌面端。",
+    "description": "Inline hint when launching PeekPin fails"
+  },
+  "noticeMissingTitle": {
+    "message": "未检测到 PeekPin 桌面端",
+    "description": "In-page notice title when desktop app is not installed"
+  },
+  "noticeMissingBody": {
+    "message": "请先安装并打开 PeekPin 桌面端，再钉住网页元素。",
+    "description": "In-page notice body when desktop app is not installed"
+  },
+  "noticeOfflineTitle": {
+    "message": "未能连接到 PeekPin 桌面端",
+    "description": "In-page notice title when desktop app is offline"
+  },
+  "noticeOfflineBody": {
+    "message": "请打开 PeekPin 后重试，或前往官网下载桌面端。",
+    "description": "In-page notice body when desktop app is offline"
+  },
+  "noticeForbiddenTitle": {
+    "message": "PeekPin 未授权此扩展",
+    "description": "In-page notice title when native host forbids extension"
+  },
+  "noticeForbiddenBody": {
+    "message": "请前往官网更新 PeekPin 后重新打开。",
+    "description": "In-page notice body when native host forbids extension"
+  },
+  "noticeBtnOpen": {
+    "message": "打开 PeekPin",
+    "description": "In-page notice button to launch desktop app"
+  },
+  "noticeBtnDownload": {
+    "message": "前往官网下载",
+    "description": "In-page notice button to open PeekPin website"
+  },
+  "noticeBtnRetry": {
+    "message": "重试",
+    "description": "In-page notice button to retry connection"
+  },
+  "noticeBtnClose": {
+    "message": "关闭",
+    "description": "Accessible label for closing the in-page notice"
   }
 }

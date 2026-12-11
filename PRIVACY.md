@@ -15,7 +15,7 @@ When you actively select a web page element to pin (or explicitly click **Resync
 ## Where Your Data Goes
 
 - **Local machine only**: All data is sent exclusively to the local PeekPin macOS app via Chrome's [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) host (`com.peekpin.bridge`).
-- **Zero external network requests**: This extension contains no `fetch`, `XMLHttpRequest`, `WebSocket`, or `sendBeacon` calls and never contacts any PeekPin server or third-party service.
+- **Zero external network requests**: This extension contains no `fetch`, `XMLHttpRequest`, `WebSocket`, or `sendBeacon` calls and never contacts any PeekPin server or third-party service in the background. (If the PeekPin desktop app is not installed, clicking **Download from Website** opens `https://peekpin.com` in a normal browser tab.)
 - **No analytics or tracking**: We do not collect usage telemetry, browsing history, crash logs, or advertising identifiers.
 - **No sale or sharing of data**: Because no user data ever leaves your device, nothing is ever stored on our servers, sold, or shared with third parties.
 

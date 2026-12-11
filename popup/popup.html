@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>PeekPin</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="card">
+    <header class="header">
+      <div class="brand">
+        <img class="brand-icon" src="../icons/icon-48.png" width="22" height="22" alt="PeekPin">
+        <span class="brand-name">PeekPin</span>
+      </div>
+      <span id="status-pill" class="pill" data-state="checking">
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="status-text"></span>
+      </span>
+    </header>
+
+    <section class="body">
+      <h1 id="title" class="title"></h1>
+      <p id="description" class="description"></p>
+      <p id="feedback" class="feedback" hidden></p>
+    </section>
+
+    <div id="actions" class="actions" hidden>
+      <button id="primary-btn" class="btn btn-primary" type="button"></button>
+      <button id="secondary-btn" class="btn btn-secondary" type="button" hidden></button>
+    </div>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

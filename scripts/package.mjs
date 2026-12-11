@@ -12,7 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RUNTIME = ["manifest.json", "background.js", "content", "_locales", "icons"];
+const RUNTIME = ["manifest.json", "background.js", "content", "popup", "_locales", "icons"];
 const FORBIDDEN_JS = [
   { name: "network request", re: /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon)\s*\(/ },
   { name: "dynamic code", re: /\beval\s*\(|\bnew\s+Function\s*\(/ },

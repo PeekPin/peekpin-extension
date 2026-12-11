@@ -1,7 +1,14 @@
 const NATIVE_HOST = "com.peekpin.bridge";
 const EXTENSION_VERSION = "0.1.0";
+const WEBSITE_URL = "https://peekpin.com";
+const POPUP_PATH = "popup/popup.html";
 // 后台例行重连的最短间隔：主应用没在运行时，宿主会马上退出，不能每次切窗口都试。
 const PASSIVE_RETRY_MS = 30000;
+// 宿主持久离线（已停止定时重连）后，切回窗口时的最低试探间隔。
+const PASSIVE_OFFLINE_RETRY_MS = 5 * 60 * 1000;
+// 点过「前往官网下载」后，切回浏览器时最多自动试探的次数与有效期，避免未安装时重新陷入无限轮询。
+const AWAITING_INSTALL_MAX_RETRIES = 3;
+const AWAITING_INSTALL_TTL_MS = 10 * 60 * 1000;
 // 主应用要求开始选区时，等这个账号配置的窗口拿到焦点最多等多久（刚被切到前台时焦点可能还没到）。
 const FOCUS_WAIT_MS = 800;
 // 额外采集 Cookie 的相关接口域名数上限。
@@ -9,16 +16,35 @@ const MAX_RELATED_ORIGINS = 12;
 // 在 hello 里告诉主应用本扩展支持哪些能力（和 PinBridge 的 BridgeCapability 一致）；主应用只对声明过的能力发新指令。
 const CAPABILITIES = ["detachTab.confirm", "detachTab.verifySource", "detachTab.recheckSource", "collectSession.sourceTab"];
 
-// 连接断开（主应用退出或重启）后定时重连：只靠切窗口、切标签页触发的话，主应用重启后一直停在同一个标签页里，
-// 按快捷键时扩展还没连上，选区就退回成截图卡片。前 RECONNECT_FAST_ATTEMPTS 次每半分钟一次，之后每 5 分钟一次。
+// 连接断开（主应用退出或重启）后定时重连：前 RECONNECT_FAST_ATTEMPTS 次每半分钟一次，
+// 之后每 5 分钟一次，累计达到 RECONNECT_MAX_ATTEMPTS 后停止轮询，避免长期后台唤醒；
+// 宿主未安装或被拒绝时直接停止定时重连。
 const RECONNECT_ALARM = "peekpin-reconnect";
-const RECONNECT_FAST_ATTEMPTS = 20;
+const RECONNECT_FAST_ATTEMPTS = 6;
+const RECONNECT_MAX_ATTEMPTS = 12;
 // 连接保持这么久没断就算连上了（主应用没在运行时宿主会马上退出）。
 const CONNECTED_AFTER_MS = 5000;
+// 被动检查（launchApp: false，如弹窗状态查询）时等待宿主快速退出的窗口。
+const HOST_PROBE_MS = 250;
+// 主动拉起（launchApp: true）时必须长于 PinNativeHost 的 3 秒等 socket 上限，
+// 避免「已装未运行但启动失败」时假阳性；主应用收到 hello 后会立即回一帧 ping 提前结束等待。
+const HOST_LAUNCH_PROBE_MS = 3500;
 
 let nativePort = null;
 let portReady = null;
+let nativePortState = null;
 let lastPassiveAttempt = 0;
+
+function classifyDisconnectError(message) {
+  const text = String(message || "");
+  if (/not found/i.test(text) || /failed to start/i.test(text)) return "missing";
+  if (/forbidden/i.test(text)) return "forbidden";
+  return "offline";
+}
+
+function isPersistentHostMissing(state) {
+  return state === "missing" || state === "forbidden";
+}
 
 async function ensureProfileID() {
   const stored = await chrome.storage.local.get("profileID");
@@ -28,83 +54,274 @@ async function ensureProfileID() {
   return profileID;
 }
 
-/// 建立（或复用）到宿主的连接。`launchApp` 为 true 时，主应用没在运行会被拉起；
-/// 后台例行重连传 false，用户退出主应用后不会被扩展又拉起来。
-function ensurePort(launchApp) {
-  if (nativePort && portReady) return portReady;
+/// 建立（或复用）到宿主的连接，返回 { port, state } 以便调用方只操作自己的端口状态。
+function acquirePort(launchApp) {
+  if (nativePort && portReady && nativePortState) {
+    const state = nativePortState;
+    return (async () => ({ port: await portReady, state }))();
+  }
   const port = chrome.runtime.connectNative(NATIVE_HOST);
-  nativePort = port;
-  port.onMessage.addListener((message) => {
-    void handleNativeMessage(message);
-  });
-  port.onDisconnect.addListener(() => {
+  let resolveDisconnect;
+  let resolveConfirmed;
+  const disconnectPromise = new Promise((resolve) => { resolveDisconnect = resolve; });
+  const confirmedPromise = new Promise((resolve) => { resolveConfirmed = resolve; });
+  const state = {
+    port,
+    confirmed: false,
+    disconnected: false,
+    handledDisconnect: false,
+    disconnectHandledPromise: null,
+    disconnectState: "offline",
+    disconnectPromise,
+    confirmedPromise,
+    markConfirmed() {
+      if (this.confirmed || this.disconnected) return;
+      this.confirmed = true;
+      resolveConfirmed(true);
+    },
+    markDisconnected(reason) {
+      if (this.disconnected) return;
+      this.disconnected = true;
+      this.disconnectState = reason;
+      resolveDisconnect(reason);
+    }
+  };
+  const onPortFailed = (reason) => {
+    state.markDisconnected(reason);
     if (nativePort === port) {
       nativePort = null;
       portReady = null;
-      void scheduleReconnect();
+      nativePortState = null;
     }
+    if (!state.handledDisconnect) {
+      state.handledDisconnect = true;
+      state.disconnectHandledPromise = handleHostDisconnected(reason);
+    }
+  };
+  state.onPortFailed = onPortFailed;
+  nativePort = port;
+  nativePortState = state;
+  port.onMessage.addListener((message) => {
+    state.markConfirmed();
+    if (nativePort === port) void markConnected();
+    void handleNativeMessage(message);
+  });
+  port.onDisconnect.addListener(() => {
     const err = chrome.runtime.lastError;
+    const reason = classifyDisconnectError(err?.message);
+    onPortFailed(reason);
     if (err) {
       console.warn("[PeekPin] native port disconnected:", err.message);
     }
   });
   setTimeout(() => {
-    if (nativePort === port) void markConnected();
+    if (nativePort === port) {
+      state.markConfirmed();
+      void markConnected();
+    }
   }, CONNECTED_AFTER_MS);
   portReady = (async () => {
-    const profileID = await ensureProfileID();
-    port.postMessage({
-      type: "hello", extensionVersion: EXTENSION_VERSION, profileID, launchApp: Boolean(launchApp), capabilities: CAPABILITIES
-    });
+    try {
+      const profileID = await ensureProfileID();
+      port.postMessage({
+        type: "hello", extensionVersion: EXTENSION_VERSION, profileID, launchApp: Boolean(launchApp), capabilities: CAPABILITIES
+      });
+    } catch (err) {
+      onPortFailed(classifyDisconnectError(err?.message));
+      throw err;
+    }
     return port;
   })();
-  return portReady;
+  return (async () => ({ port: await portReady, state }))();
+}
+
+/// 建立（或复用）到宿主的连接。`launchApp` 为 true 时，主应用没在运行会被拉起；
+/// 后台例行重连传 false，用户退出主应用后不会被扩展又拉起来。
+function ensurePort(launchApp) {
+  return (async () => (await acquirePort(launchApp)).port)();
+}
+
+/// 确认刚建好的端口没有被 Chrome 断开；收到主应用回包时提前结束等待。
+async function verifyPortAlive(state, probeMs = HOST_PROBE_MS) {
+  if (!state || state.disconnected) {
+    if (state?.disconnectHandledPromise) await state.disconnectHandledPromise;
+    return { ok: false, hostState: state?.disconnectState || "offline" };
+  }
+  if (state.confirmed) {
+    return { ok: true, hostState: "connected" };
+  }
+  let timer = null;
+  const waitDisconnect = async () => {
+    const reason = await state.disconnectPromise;
+    if (state.disconnectHandledPromise) await state.disconnectHandledPromise;
+    return { ok: false, hostState: reason };
+  };
+  const waitConfirmed = async () => {
+    await state.confirmedPromise;
+    return { ok: true, hostState: "connected" };
+  };
+  const waitTimeout = () => new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve(state.disconnected
+        ? { ok: false, hostState: state.disconnectState }
+        : { ok: true, hostState: "connected" });
+    }, probeMs);
+  });
+  const result = await Promise.race([waitDisconnect(), waitConfirmed(), waitTimeout()]);
+  if (timer !== null) clearTimeout(timer);
+  return result;
+}
+
+async function ensurePortVerified(launchApp, probeMs = launchApp ? HOST_LAUNCH_PROBE_MS : HOST_PROBE_MS) {
+  let state = null;
+  try {
+    const acquired = acquirePort(launchApp);
+    state = nativePortState;
+    const resolved = await acquired;
+    state = resolved.state;
+  } catch (err) {
+    if (state?.disconnectHandledPromise) await state.disconnectHandledPromise;
+    const reason = state?.disconnectState || classifyDisconnectError(err?.message);
+    if (!state?.handledDisconnect) {
+      await handleHostDisconnected(reason, { schedule: false });
+    }
+    return { ok: false, hostState: reason };
+  }
+  const result = await verifyPortAlive(state, probeMs);
+  if (result.ok && launchApp) {
+    await markConnected();
+  }
+  return result;
+}
+
+async function postToNativeDetailed(message, { launchApp = false } = {}) {
+  let state = null;
+  try {
+    const acquired = acquirePort(launchApp);
+    state = nativePortState;
+    const resolved = await acquired;
+    state = resolved.state;
+    resolved.port.postMessage(message);
+    return { ok: true, state };
+  } catch (err) {
+    console.warn("[PeekPin] failed to post native message:", err);
+    const reason = state?.disconnectState || classifyDisconnectError(err?.message);
+    if (state?.onPortFailed) {
+      state.onPortFailed(reason);
+      if (state.disconnectHandledPromise) await state.disconnectHandledPromise;
+    }
+    return { ok: false, state, reason };
+  }
 }
 
 async function postToNative(message, { launchApp = false } = {}) {
-  try {
-    const port = await ensurePort(launchApp);
-    port.postMessage(message);
-    return true;
-  } catch (err) {
-    console.warn("[PeekPin] failed to post native message:", err);
-    nativePort = null;
-    portReady = null;
-    return false;
-  }
+  return (await postToNativeDetailed(message, { launchApp })).ok;
+}
+
+async function postIfConnected(message) {
+  if (!nativePort) return false;
+  return postToNative(message);
 }
 
 /// 后台自己发起的连接（不拉起主应用）。宿主不在或不认这个扩展时连接会立刻断开，
-/// 失败只记一笔：onDisconnect 已经排好了下次重连。
+/// 失败只记一笔：onDisconnect 已经排好了下次重连（或停止轮询）。
 function connectInBackground() {
   try {
-    ensurePort(false).catch((err) => console.warn("[PeekPin] background connect failed:", err));
+    const ready = ensurePort(false);
+    void (async () => {
+      try {
+        await ready;
+      } catch (err) {
+        console.warn("[PeekPin] background connect failed:", err);
+      }
+    })();
   } catch (err) {
     console.warn("[PeekPin] background connect failed:", err);
-    void scheduleReconnect();
+    void handleHostDisconnected(classifyDisconnectError(err?.message));
   }
 }
 
-function passiveConnect() {
+async function passiveConnect({ fromFocus = false, force = false } = {}) {
   if (nativePort) return;
   const now = Date.now();
-  if (now - lastPassiveAttempt < PASSIVE_RETRY_MS) return;
+  const {
+    hostState = "unknown",
+    reconnectAttempts = 0,
+    awaitingInstallRetries = 0,
+    awaitingInstallUntil = 0
+  } = await chrome.storage.session.get(["hostState", "reconnectAttempts", "awaitingInstallRetries", "awaitingInstallUntil"]);
+  if (nativePort) return;
+
+  if (!force) {
+    if (isPersistentHostMissing(hostState)) {
+      // 宿主未安装或被拒绝时不再后台轮询；点过「前往官网下载」后仅在有限次数和有效期内于切回窗口时试探。
+      if (!fromFocus || awaitingInstallRetries <= 0) return;
+      if (now >= awaitingInstallUntil) {
+        await chrome.storage.session.set({ awaitingInstallRetries: 0, awaitingInstallUntil: 0 });
+        return;
+      }
+      if (now - lastPassiveAttempt < PASSIVE_RETRY_MS) return;
+      await chrome.storage.session.set({ awaitingInstallRetries: awaitingInstallRetries - 1 });
+    } else if (reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+      // 宿主持久离线并停止定时重连后，不再在每次切标签页时唤醒，仅在窗口重获焦点且超过冷却后试探。
+      if (!fromFocus) return;
+      if (now - lastPassiveAttempt < PASSIVE_OFFLINE_RETRY_MS) return;
+    } else if (now - lastPassiveAttempt < PASSIVE_RETRY_MS) {
+      return;
+    }
+  }
   lastPassiveAttempt = now;
   connectInBackground();
 }
 
-async function scheduleReconnect() {
+async function scheduleReconnect(reason = "offline") {
   if (!chrome.alarms) return;
+  if (isPersistentHostMissing(reason)) {
+    await chrome.alarms.clear(RECONNECT_ALARM);
+    return;
+  }
   const { reconnectAttempts = 0 } = await chrome.storage.session.get("reconnectAttempts");
-  await chrome.storage.session.set({ reconnectAttempts: reconnectAttempts + 1 });
+  const nextAttempts = reconnectAttempts + 1;
+  await chrome.storage.session.set({ reconnectAttempts: nextAttempts });
   if (nativePort) return;
+  if (reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+    await chrome.alarms.clear(RECONNECT_ALARM);
+    return;
+  }
   const delayInMinutes = reconnectAttempts < RECONNECT_FAST_ATTEMPTS ? 0.5 : 5;
   await chrome.alarms.create(RECONNECT_ALARM, { delayInMinutes });
 }
 
 async function markConnected() {
-  await chrome.storage.session.set({ reconnectAttempts: 0 });
+  await chrome.storage.session.set({
+    hostState: "connected",
+    reconnectAttempts: 0,
+    awaitingInstallRetries: 0,
+    awaitingInstallUntil: 0
+  });
   if (chrome.alarms) await chrome.alarms.clear(RECONNECT_ALARM);
+  await syncActionPopup("connected");
+}
+
+async function handleHostDisconnected(reason = "offline", { schedule = true } = {}) {
+  const nextState = reason || "offline";
+  await chrome.storage.session.set({ hostState: nextState });
+  await syncActionPopup(nextState);
+  if (schedule) {
+    await scheduleReconnect(nextState);
+  } else if (isPersistentHostMissing(nextState) && chrome.alarms) {
+    await chrome.alarms.clear(RECONNECT_ALARM);
+  }
+  // 选区中途宿主断线时立刻结束选区并弹出页内引导，避免框选结束后悄无声息消失。
+  const ended = await withPickState(() => endPickIf(() => true));
+  if (ended) {
+    try {
+      await chrome.tabs.sendMessage(ended.tabID, { type: "PIN_CANCEL_PICK", pickID: ended.pickID });
+    } catch {
+      // 内容脚本未注入或标签页已关闭
+    }
+    await showInPageNotice(ended.tabID, nextState);
+  }
 }
 
 chrome.alarms?.onAlarm.addListener((alarm) => {
@@ -248,6 +465,111 @@ function isWebURL(url) {
   return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
 }
 
+function isInjectableURL(url) {
+  if (!isWebURL(url)) return false;
+  try {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === "chromewebstore.google.com") return false;
+    if (hostname === "chrome.google.com" && pathname.startsWith("/webstore")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/// 同步工具栏弹窗：未连上宿主时所有页面点击图标都弹引导弹窗；
+/// 已连上时普通网页保持无弹窗（一键直达选区），chrome:// 等受限页弹说明弹窗。
+async function syncActionPopup(hostState, tabsToSync = null) {
+  if (!chrome.action?.setPopup) return;
+  const disconnected = hostState === "missing" || hostState === "forbidden" || hostState === "offline";
+  const globalPopup = disconnected ? POPUP_PATH : "";
+  try {
+    await chrome.action.setPopup({ popup: globalPopup });
+  } catch {
+    // 忽略测试环境或不支持时的错误
+  }
+  let tabs = tabsToSync;
+  if (!tabs) {
+    try {
+      tabs = await chrome.tabs.query({});
+    } catch {
+      tabs = [];
+    }
+  }
+  await Promise.allSettled(
+    tabs
+      .filter((tab) => typeof tab?.id === "number")
+      .map((tab) => chrome.action.setPopup({
+        tabId: tab.id,
+        popup: disconnected || !isInjectableURL(tab.url) ? POPUP_PATH : ""
+      }))
+  );
+}
+
+async function syncSingleTabPopup(tabId, knownTab = null) {
+  if (!chrome.action?.setPopup || typeof tabId !== "number") return;
+  const { hostState = "unknown" } = await chrome.storage.session.get("hostState");
+  const disconnected = hostState === "missing" || hostState === "forbidden" || hostState === "offline";
+  let tab = knownTab;
+  if (!tab && !disconnected) {
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      return;
+    }
+  }
+  const tabPopup = disconnected || !isInjectableURL(tab?.url) ? POPUP_PATH : "";
+  try {
+    await chrome.action.setPopup({ tabId, popup: tabPopup });
+  } catch {
+    // 忽略已关闭的标签页
+  }
+}
+
+async function openPopupOrFlashBadge(tabId) {
+  if (chrome.action?.openPopup) {
+    try {
+      await chrome.action.openPopup();
+      return;
+    } catch {
+      // 无用户手势或不支持时退回角标提示
+    }
+  }
+  await flashErrorBadge(tabId);
+}
+
+async function showInPageNotice(tabId, reason) {
+  if (typeof tabId !== "number") return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!isInjectableURL(tab.url)) {
+      await syncSingleTabPopup(tabId, tab);
+      await openPopupOrFlashBadge(tabId);
+      return false;
+    }
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content/notice.js"]
+    });
+    await chrome.tabs.sendMessage(tabId, { type: "PIN_SHOW_NOTICE", reason });
+    return true;
+  } catch (err) {
+    console.warn("[PeekPin] unable to show in-page notice:", err);
+    await openPopupOrFlashBadge(tabId);
+    return false;
+  }
+}
+
+async function openDownloadPage() {
+  await chrome.storage.session.set({
+    awaitingInstallRetries: AWAITING_INSTALL_MAX_RETRIES,
+    awaitingInstallUntil: Date.now() + AWAITING_INSTALL_TTL_MS
+  });
+  if (chrome.tabs?.create) {
+    await chrome.tabs.create({ url: WEBSITE_URL });
+  }
+}
+
 /// 用户眼前的那个标签页（拿到焦点的窗口里的当前标签页）。不去别的窗口里找：
 /// 前台是设置页这类选不了的页面时，在后台窗口里开始选区用户看不到。
 async function focusedTab() {
@@ -360,16 +682,33 @@ function showPickingIcon(tabId, picking) {
 async function startPickInTab(tab, { launchApp = false, attempt = beginPickAttempt(tab?.id) } = {}) {
   if (!isAttemptActive(attempt, tab?.id)) {
     if (attempt.cancelReason === "tabEvent" || (tab && attempt.invalidatedTabs.has(tab.id))) {
-      void postToNative({ type: "pickCancelled" });
+      void postIfConnected({ type: "pickCancelled" });
     }
-    return;
+    return false;
   }
   if (!tab || typeof tab.id !== "number") {
     clearAttempt(attempt);
-    void postToNative({ type: "pickCancelled" });
-    return;
+    void postIfConnected({ type: "pickCancelled" });
+    return false;
+  }
+  if (!isInjectableURL(tab.url)) {
+    clearAttempt(attempt);
+    void postIfConnected({ type: "pickCancelled" });
+    await syncSingleTabPopup(tab.id, tab);
+    await openPopupOrFlashBadge(tab.id);
+    return false;
   }
   bindAttemptTab(attempt, tab.id);
+  if (launchApp) {
+    // 用户主动发起选区前先确认宿主确实可达，避免未装桌面端或 App 拉起失败时「假成功」。
+    const probe = await ensurePortVerified(true, HOST_LAUNCH_PROBE_MS);
+    if (!isAttemptActive(attempt, tab.id)) return false;
+    if (!probe.ok) {
+      clearAttempt(attempt);
+      await showInPageNotice(tab.id, probe.hostState);
+      return false;
+    }
+  }
   // 先登记再注入：注入期间页面刷新、用户切走，都能找到这次选区并撤销，主应用收得到取消。
   const pickID = crypto.randomUUID();
   const registered = await withPickState(async () => {
@@ -380,22 +719,24 @@ async function startPickInTab(tab, { launchApp = false, attempt = beginPickAttem
   });
   if (!registered) {
     if (attempt.cancelReason === "tabEvent" || attempt.invalidatedTabs.has(tab.id)) {
-      void postToNative({ type: "pickCancelled" });
+      void postIfConnected({ type: "pickCancelled" });
     }
-    return;
+    return false;
   }
   try {
-    // 用户主动选区：主应用没在运行就拉起它，否则选完没处可钉。
-    await ensurePort(launchApp);
+    if (!launchApp) {
+      await ensurePort(false);
+    }
     if (!isAttemptActive(attempt, tab.id)) {
       await withPickState(() => endPickIf((pick) => pick.pickID === pickID));
-      return;
+      return false;
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["content/mirror-runtime.js", "content/mirror.js", "content/picker.js"]
     });
     // 打开选区也排进队列：注入期间这次选区已被撤销，就不再在那个标签页里打开。
+    let started = false;
     await withPickState(async () => {
       if (!isAttemptActive(attempt, tab.id)) {
         await endPickIf((pick) => pick.pickID === pickID);
@@ -404,13 +745,16 @@ async function startPickInTab(tab, { launchApp = false, attempt = beginPickAttem
       if ((await currentPick())?.pickID !== pickID) return;
       clearAttempt(attempt);
       await chrome.tabs.sendMessage(tab.id, { type: "PIN_TOGGLE_PICK", tabID: tab.id, pickID });
+      started = true;
     });
+    return started;
   } catch (err) {
     console.warn("[PeekPin] unable to inject picker:", err);
     // 只撤销这一次登记的；已被刷新、切标签页撤销过的，主应用已经收到过取消。
     const ended = await withPickState(() => endPickIf((pick) => pick.pickID === pickID));
-    if (ended) void postToNative({ type: "pickCancelled" });
+    if (ended) void postIfConnected({ type: "pickCancelled" });
     await flashErrorBadge(tab.id);
+    return false;
   } finally {
     clearAttempt(attempt);
   }
@@ -421,17 +765,20 @@ async function startPickInFocusedTab(options = {}) {
   const tab = await focusedTab();
   if (!isAttemptActive(attempt, tab?.id)) {
     if (attempt.cancelReason === "tabEvent" || (tab && attempt.invalidatedTabs.has(tab.id))) {
-      void postToNative({ type: "pickCancelled" });
+      void postIfConnected({ type: "pickCancelled" });
     }
-    return;
+    return false;
   }
-  if (!tab || !isWebURL(tab.url)) {
+  if (!tab || !isInjectableURL(tab.url)) {
     clearAttempt(attempt);
-    void postToNative({ type: "pickCancelled" });
-    if (tab) await flashErrorBadge(tab.id);
-    return;
+    void postIfConnected({ type: "pickCancelled" });
+    if (tab) {
+      await syncSingleTabPopup(tab.id, tab);
+      await openPopupOrFlashBadge(tab.id);
+    }
+    return false;
   }
-  await startPickInTab(tab, { ...options, attempt });
+  return startPickInTab(tab, { ...options, attempt });
 }
 
 /// 取消正在进行的选区：选区开在哪个标签页就发给哪个（用户可能已经切到别的窗口）。
@@ -476,7 +823,7 @@ async function mirrorsInTab(tabID) {
 }
 
 function postMirrorDetached(mirrorID, reason) {
-  void postToNative({ type: "mirrorEvent", mirror: { kind: "detached", mirrorID, seq: 0, reason, sentAt: Date.now() } });
+  void postIfConnected({ type: "mirrorEvent", mirror: { kind: "detached", mirrorID, seq: 0, reason, sentAt: Date.now() } });
 }
 
 /// 把主应用的重发、点击、停止指令交给镜像所在标签页里的内容脚本。
@@ -621,21 +968,22 @@ chrome.commands.onCommand.addListener((command) => {
 
 chrome.runtime.onInstalled.addListener(() => {
   void ensureProfileID();
-  passiveConnect();
+  void passiveConnect({ force: true });
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  passiveConnect();
+  void passiveConnect({ force: true });
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
   if (windowId !== chrome.windows.WINDOW_ID_NONE) {
-    passiveConnect();
+    void passiveConnect({ fromFocus: true });
   }
 });
 
 chrome.tabs.onActivated.addListener((info) => {
-  passiveConnect();
+  void passiveConnect();
+  void syncSingleTabPopup(info.tabId);
   invalidatePickAttemptExceptTab(info.tabId);
   void withPickState(async () => {
     const ended = await endPickIf((pick) => pick.tabID !== info.tabId);
@@ -645,20 +993,23 @@ chrome.tabs.onActivated.addListener((info) => {
     } catch {
       // 原标签页可能已关闭、跳转，或选区脚本还没注入完
     }
-    void postToNative({ type: "pickCancelled" });
+    void postIfConnected({ type: "pickCancelled" });
   });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   invalidatePickAttemptForTab(tabId);
   void withPickState(async () => {
-    if (await endPickIf((pick) => pick.tabID === tabId)) void postToNative({ type: "pickCancelled" });
+    if (await endPickIf((pick) => pick.tabID === tabId)) void postIfConnected({ type: "pickCancelled" });
   });
   void detachMirrorsInTab(tabId, "tabClosed");
 });
 
 // 整页刷新、跳到别的网址时内容脚本跟着页面销毁，来不及自己说一声；单页应用的站内跳转不触发 loading，由内容脚本自己处理。
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url || changeInfo.status === "complete") {
+    void syncSingleTabPopup(tabId, tab);
+  }
   if (changeInfo.status !== "loading") return;
   invalidatePickAttemptForTab(tabId);
   void detachMirrorsInTab(tabId, "navigated");
@@ -671,7 +1022,7 @@ async function endPickInNavigatedTab(tabId) {
   await withPickState(async () => {
     const ended = await endPickIf((pick) => pick.tabID === tabId);
     if (!ended) return;
-    void postToNative({ type: "pickCancelled" });
+    void postIfConnected({ type: "pickCancelled" });
     try {
       await chrome.tabs.sendMessage(tabId, { type: "PIN_CANCEL_PICK", pickID: ended.pickID });
     } catch {
@@ -687,10 +1038,93 @@ async function detachMirrorsInTab(tabId, reason) {
   for (const mirrorID of ids) postMirrorDetached(mirrorID, reason);
 }
 
+async function queryPopupStatus() {
+  let hostState = "offline";
+  if (nativePort && nativePortState?.confirmed) {
+    hostState = "connected";
+  } else {
+    const probe = await ensurePortVerified(false, HOST_PROBE_MS);
+    hostState = probe.ok ? "connected" : probe.hostState;
+    if (probe.ok) await markConnected();
+  }
+  const tab = await focusedTab();
+  return {
+    hostState,
+    websiteURL: WEBSITE_URL,
+    activeTab: tab ? { id: tab.id, injectable: isInjectableURL(tab.url) } : null
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return;
-  // 只认自己注入到网页标签页里的内容脚本发来的消息。
-  if (sender.id !== chrome.runtime.id || !sender.tab) return;
+  if (sender.id !== chrome.runtime.id) return;
+
+  // 扩展弹窗页面发来的控制消息（无 sender.tab）。
+  if (!sender.tab) {
+    if (message.type === "PIN_POPUP_STATUS") {
+      (async () => {
+        sendResponse(await queryPopupStatus());
+      })();
+      return true;
+    }
+
+    if (message.type === "PIN_POPUP_LAUNCH") {
+      (async () => {
+        const probe = await ensurePortVerified(true, HOST_LAUNCH_PROBE_MS);
+        const tab = await focusedTab();
+        const activeTab = tab ? { id: tab.id, injectable: isInjectableURL(tab.url) } : null;
+        if (!probe.ok) {
+          sendResponse({ ok: false, hostState: probe.hostState, activeTab });
+          return;
+        }
+        let startedPick = false;
+        if (tab && isInjectableURL(tab.url)) {
+          startedPick = await startPickInTab(tab, { launchApp: false });
+        }
+        sendResponse({ ok: true, hostState: "connected", startedPick, activeTab });
+      })();
+      return true;
+    }
+
+    if (message.type === "PIN_POPUP_START_PICK") {
+      (async () => {
+        const probe = await ensurePortVerified(true, HOST_LAUNCH_PROBE_MS);
+        if (!probe.ok) {
+          sendResponse({ ok: false, hostState: probe.hostState });
+          return;
+        }
+        const started = await startPickInFocusedTab({ launchApp: false });
+        sendResponse({ ok: started, hostState: "connected" });
+      })();
+      return true;
+    }
+
+    if (message.type === "PIN_OPEN_DOWNLOAD") {
+      (async () => {
+        await openDownloadPage();
+        sendResponse({ ok: true });
+      })();
+      return true;
+    }
+    return;
+  }
+
+  // 以下只认自己注入到网页标签页里的内容脚本发来的消息。
+  if (message.type === "PIN_OPEN_DOWNLOAD") {
+    (async () => {
+      await openDownloadPage();
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === "PIN_RETRY_PICK") {
+    (async () => {
+      const started = await startPickInTab(sender.tab, { launchApp: true });
+      sendResponse({ ok: started });
+    })();
+    return true;
+  }
 
   if (message.type === "PIN_COMMIT_TARGET") {
     (async () => {
@@ -721,8 +1155,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sessionStorage: message.sessionStorage || {}
         }
       };
-      const ok = await postToNative({ type: "pinWebTarget", payload }, { launchApp: true });
-      sendResponse({ ok });
+      const posted = await postToNativeDetailed({ type: "pinWebTarget", payload }, { launchApp: true });
+      let ok = posted.ok;
+      let reason = posted.reason || "offline";
+      if (posted.ok) {
+        const check = await verifyPortAlive(posted.state, HOST_LAUNCH_PROBE_MS);
+        ok = check.ok;
+        reason = check.hostState;
+      } else {
+        const { hostState = "offline" } = await chrome.storage.session.get("hostState");
+        reason = hostState === "connected" ? reason : hostState;
+      }
+      if (!ok) {
+        await withPickState(() => endPickIf((pick) => pick.tabID === tabID));
+        if (typeof tabID === "number") {
+          await showInPageNotice(tabID, reason);
+        }
+      }
+      sendResponse(ok ? { ok: true } : { ok: false, reason });
     })();
     return true;
   }
@@ -732,7 +1182,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (event && typeof event.mirrorID === "string" && typeof sender.tab.id === "number") {
       if (event.kind === "detached") void forgetMirrorTabs([event.mirrorID]);
       else void rememberMirrorTab(event.mirrorID, sender.tab.id);
-      void postToNative({ type: "mirrorEvent", mirror: event });
+      void postIfConnected({ type: "mirrorEvent", mirror: event });
     }
     return;
   }
@@ -742,11 +1192,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const pickID = typeof message.pickID === "string" ? message.pickID : null;
     void withPickState(async () => {
       const ended = await endPickIf((pick) => pick.tabID === tabID && (pickID === null || pick.pickID === pickID));
-      if (ended) void postToNative({ type: "pickCancelled" });
+      if (ended) void postIfConnected({ type: "pickCancelled" });
     });
     sendResponse({ ok: true });
   }
 });
 
-// Service Worker 被唤醒时试着连一次（不拉起主应用），让主应用的快捷键能反向触发选区。
-passiveConnect();
+// Service Worker 被唤醒时试着连一次（不拉起主应用），让主应用的快捷键能反向触发选区；
+// 宿主已确认未安装或已达重连上限时跳过，不再反复拉起空连接。
+void passiveConnect();
