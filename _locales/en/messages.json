@@ -1,0 +1,154 @@
+{
+  "extDescription": {
+    "message": "Select any web page element and pin it as a live, interactive desktop card in PeekPin.",
+    "description": "Chrome Web Store / extensions page description"
+  },
+  "actionTitle": {
+    "message": "PeekPin (select a web page element to pin)",
+    "description": "Toolbar button tooltip"
+  },
+  "commandTogglePick": {
+    "message": "Start or stop selecting a web page element",
+    "description": "Keyboard shortcut description"
+  },
+  "pickerDone": {
+    "message": "Done",
+    "description": "Button that ends element selection"
+  },
+  "pickerHud": {
+    "message": "Hover to select, scroll or ↑↓ to change level, drag to select an area, F to freeze, click to pin, Esc to exit",
+    "description": "Hint bar shown while selecting"
+  },
+  "pickerHudFreeze": {
+    "message": "❄ Freeze mode: click to pin a still frame, F back to live, Esc to exit",
+    "description": "Hint bar shown while selecting in freeze mode"
+  },
+  "pickerFreezePrefix": {
+    "message": "❄ Freeze: $1",
+    "description": "Selection label in freeze mode; $1 is the label"
+  },
+  "pickerKindWithLabel": {
+    "message": "$1 “$2”",
+    "description": "Element type with its accessible name, e.g. Button “Save”; $1 is the type, $2 the name"
+  },
+  "pickerLevel": {
+    "message": "Level $1 of $2",
+    "description": "Level indicator on the selection label; $1 is the current level, $2 the total"
+  },
+  "kind_multiColumn": {
+    "message": "Multi-Column",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_primaryColumn": {
+    "message": "Main Column",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_navColumn": {
+    "message": "Navigation Bar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_sideColumn": {
+    "message": "Sidebar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_mainArea": {
+    "message": "Main Content",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_feed": {
+    "message": "Feed",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_sidebar": {
+    "message": "Sidebar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_nav": {
+    "message": "Navigation",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_navBar": {
+    "message": "Navigation Bar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_search": {
+    "message": "Search",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_header": {
+    "message": "Header",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_footer": {
+    "message": "Footer",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_article": {
+    "message": "Article",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_dialog": {
+    "message": "Dialog",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_tabList": {
+    "message": "Tab Bar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_toolbar": {
+    "message": "Toolbar",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_menu": {
+    "message": "Menu",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_list": {
+    "message": "List",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_table": {
+    "message": "Table",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_form": {
+    "message": "Form",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_button": {
+    "message": "Button",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_block": {
+    "message": "Block",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_region": {
+    "message": "Section",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_chart": {
+    "message": "Chart",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_graphic": {
+    "message": "Graphic",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_image": {
+    "message": "Image",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_video": {
+    "message": "Video",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_link": {
+    "message": "Link",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_page": {
+    "message": "Whole Page",
+    "description": "Element type shown on the selection label"
+  }
+}

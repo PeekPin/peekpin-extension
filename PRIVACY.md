@@ -1,0 +1,46 @@
+# Privacy Policy — PeekPin Chrome Extension
+
+_Last updated: 2026-12-11_
+
+The PeekPin Chrome extension is designed to work **100% locally** on your Mac together with the PeekPin desktop application.
+
+## What Data the Extension Accesses
+
+When you actively select a web page element to pin (or explicitly click **Resync Sign-In** in PeekPin), the extension reads only the information needed to display and keep that pinned card working inside the local PeekPin macOS app:
+
+- **Page structure & styles**: The selected DOM element, its CSS selector, bounding geometry, stylesheets, and live DOM mutations while mirrored.
+- **Page metadata**: Page URL, page title, tab ID, and zoom level.
+- **Session data for the pinned site (local-only)**: Cookies (`chrome.cookies.getAll`), `localStorage`, and `sessionStorage` for the specific site you chose to pin, so the local PeekPin desktop card can display authenticated pages you are already signed into.
+
+## Where Your Data Goes
+
+- **Local machine only**: All data is sent exclusively to the local PeekPin macOS app via Chrome's [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) host (`com.peekpin.bridge`).
+- **Zero external network requests**: This extension contains no `fetch`, `XMLHttpRequest`, `WebSocket`, or `sendBeacon` calls and never contacts any PeekPin server or third-party service.
+- **No analytics or tracking**: We do not collect usage telemetry, browsing history, crash logs, or advertising identifiers.
+- **No sale or sharing of data**: Because no user data ever leaves your device, nothing is ever stored on our servers, sold, or shared with third parties.
+
+## Storage & Retention
+
+- The extension stores only an anonymous, randomly generated local `profileID` (`chrome.storage.local`) and ephemeral active-session state (`chrome.storage.session`) inside your browser profile.
+- It does **not** persist page content, cookies, or tokens in extension storage.
+- You can clear web card sign-in data at any time from **PeekPin → Settings → Browser → Clear**, or uninstall the extension to remove all browser-side state immediately.
+
+## Permissions Explained
+
+| Permission | Why it is required |
+| --- | --- |
+| `nativeMessaging` | Communicate directly with the local PeekPin macOS desktop app (`com.peekpin.bridge`). |
+| `tabs` | Identify the active tab, read page URL/title/zoom, and detach a tab into its own window when falling back to browser capture. |
+| `scripting` | Inject the local element picker (`content/picker.js`) and DOM mirror (`content/mirror.js`, `content/mirror-runtime.js`) into the tab you choose to pin. |
+| `cookies` | Read cookies for the specific site you pin so the local PeekPin web card reflects your existing sign-in state without asking you to sign in again. |
+| `<all_urls>` | Allow pinning elements and mirroring updates on any website you visit. |
+| `storage` | Persist a random local `profileID` and keep MV3 service-worker session state across restarts. |
+| `alarms` | Periodically reconnect to the local PeekPin desktop app if it restarts. |
+
+## Open-Source Verification
+
+This extension is distributed as unbundled, human-readable JavaScript with zero third-party dependencies so anyone can audit every line of code that runs in the browser.
+
+## Contact
+
+For privacy questions or security reports, please open an issue in this repository.

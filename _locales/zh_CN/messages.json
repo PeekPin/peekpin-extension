@@ -1,0 +1,154 @@
+{
+  "extDescription": {
+    "message": "选中任意网页元素，在 PeekPin 里钉成可交互的实时桌面卡片。",
+    "description": "Chrome Web Store / extensions page description"
+  },
+  "actionTitle": {
+    "message": "PeekPin（选择网页元素钉到桌面）",
+    "description": "Toolbar button tooltip"
+  },
+  "commandTogglePick": {
+    "message": "开始/结束选择网页元素",
+    "description": "Keyboard shortcut description"
+  },
+  "pickerDone": {
+    "message": "完成",
+    "description": "Button that ends element selection"
+  },
+  "pickerHud": {
+    "message": "悬停选元素，滚轮/↑↓ 切层级，拖拽框选，F 定格，单击钉住，Esc 退出",
+    "description": "Hint bar shown while selecting"
+  },
+  "pickerHudFreeze": {
+    "message": "❄ 定格模式：单击钉成定格图，F 改回实时，Esc 退出",
+    "description": "Hint bar shown while selecting in freeze mode"
+  },
+  "pickerFreezePrefix": {
+    "message": "❄ 定格：$1",
+    "description": "Selection label in freeze mode; $1 is the label"
+  },
+  "pickerKindWithLabel": {
+    "message": "$1「$2」",
+    "description": "Element type with its accessible name, e.g. Button “Save”; $1 is the type, $2 the name"
+  },
+  "pickerLevel": {
+    "message": "第 $1 层 / 共 $2 层",
+    "description": "Level indicator on the selection label; $1 is the current level, $2 the total"
+  },
+  "kind_multiColumn": {
+    "message": "多列容器",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_primaryColumn": {
+    "message": "主内容列",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_navColumn": {
+    "message": "导航栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_sideColumn": {
+    "message": "侧栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_mainArea": {
+    "message": "主内容区",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_feed": {
+    "message": "信息流",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_sidebar": {
+    "message": "侧栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_nav": {
+    "message": "导航",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_navBar": {
+    "message": "导航栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_search": {
+    "message": "搜索",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_header": {
+    "message": "页眉",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_footer": {
+    "message": "页脚",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_article": {
+    "message": "文章",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_dialog": {
+    "message": "弹窗",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_tabList": {
+    "message": "标签栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_toolbar": {
+    "message": "工具栏",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_menu": {
+    "message": "菜单",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_list": {
+    "message": "列表",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_table": {
+    "message": "表格",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_form": {
+    "message": "表单",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_button": {
+    "message": "按钮",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_block": {
+    "message": "区块",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_region": {
+    "message": "区域",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_chart": {
+    "message": "图表",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_graphic": {
+    "message": "图形",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_image": {
+    "message": "图片",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_video": {
+    "message": "视频",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_link": {
+    "message": "链接",
+    "description": "Element type shown on the selection label"
+  },
+  "kind_page": {
+    "message": "整页",
+    "description": "Element type shown on the selection label"
+  }
+}

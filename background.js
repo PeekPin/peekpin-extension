@@ -1,0 +1,750 @@
+const NATIVE_HOST = "com.peekpin.bridge";
+const EXTENSION_VERSION = "0.1.0";
+// 后台例行重连的最短间隔：主应用没在运行时，宿主会马上退出，不能每次切窗口都试。
+const PASSIVE_RETRY_MS = 30000;
+// 主应用要求开始选区时，等这个账号配置的窗口拿到焦点最多等多久（刚被切到前台时焦点可能还没到）。
+const FOCUS_WAIT_MS = 800;
+// 额外采集 Cookie 的相关接口域名数上限。
+const MAX_RELATED_ORIGINS = 12;
+// 在 hello 里告诉主应用本扩展支持哪些能力（和 PinBridge 的 BridgeCapability 一致）；主应用只对声明过的能力发新指令。
+const CAPABILITIES = ["detachTab.confirm", "detachTab.verifySource", "detachTab.recheckSource", "collectSession.sourceTab"];
+
+// 连接断开（主应用退出或重启）后定时重连：只靠切窗口、切标签页触发的话，主应用重启后一直停在同一个标签页里，
+// 按快捷键时扩展还没连上，选区就退回成截图卡片。前 RECONNECT_FAST_ATTEMPTS 次每半分钟一次，之后每 5 分钟一次。
+const RECONNECT_ALARM = "peekpin-reconnect";
+const RECONNECT_FAST_ATTEMPTS = 20;
+// 连接保持这么久没断就算连上了（主应用没在运行时宿主会马上退出）。
+const CONNECTED_AFTER_MS = 5000;
+
+let nativePort = null;
+let portReady = null;
+let lastPassiveAttempt = 0;
+
+async function ensureProfileID() {
+  const stored = await chrome.storage.local.get("profileID");
+  if (stored.profileID) return stored.profileID;
+  const profileID = crypto.randomUUID();
+  await chrome.storage.local.set({ profileID });
+  return profileID;
+}
+
+/// 建立（或复用）到宿主的连接。`launchApp` 为 true 时，主应用没在运行会被拉起；
+/// 后台例行重连传 false，用户退出主应用后不会被扩展又拉起来。
+function ensurePort(launchApp) {
+  if (nativePort && portReady) return portReady;
+  const port = chrome.runtime.connectNative(NATIVE_HOST);
+  nativePort = port;
+  port.onMessage.addListener((message) => {
+    void handleNativeMessage(message);
+  });
+  port.onDisconnect.addListener(() => {
+    if (nativePort === port) {
+      nativePort = null;
+      portReady = null;
+      void scheduleReconnect();
+    }
+    const err = chrome.runtime.lastError;
+    if (err) {
+      console.warn("[PeekPin] native port disconnected:", err.message);
+    }
+  });
+  setTimeout(() => {
+    if (nativePort === port) void markConnected();
+  }, CONNECTED_AFTER_MS);
+  portReady = (async () => {
+    const profileID = await ensureProfileID();
+    port.postMessage({
+      type: "hello", extensionVersion: EXTENSION_VERSION, profileID, launchApp: Boolean(launchApp), capabilities: CAPABILITIES
+    });
+    return port;
+  })();
+  return portReady;
+}
+
+async function postToNative(message, { launchApp = false } = {}) {
+  try {
+    const port = await ensurePort(launchApp);
+    port.postMessage(message);
+    return true;
+  } catch (err) {
+    console.warn("[PeekPin] failed to post native message:", err);
+    nativePort = null;
+    portReady = null;
+    return false;
+  }
+}
+
+function passiveConnect() {
+  if (nativePort) return;
+  const now = Date.now();
+  if (now - lastPassiveAttempt < PASSIVE_RETRY_MS) return;
+  lastPassiveAttempt = now;
+  try {
+    void ensurePort(false);
+  } catch (err) {
+    console.warn("[PeekPin] passive connect failed:", err);
+  }
+}
+
+async function scheduleReconnect() {
+  if (!chrome.alarms) return;
+  const { reconnectAttempts = 0 } = await chrome.storage.session.get("reconnectAttempts");
+  await chrome.storage.session.set({ reconnectAttempts: reconnectAttempts + 1 });
+  if (nativePort) return;
+  const delayInMinutes = reconnectAttempts < RECONNECT_FAST_ATTEMPTS ? 0.5 : 5;
+  await chrome.alarms.create(RECONNECT_ALARM, { delayInMinutes });
+}
+
+async function markConnected() {
+  await chrome.storage.session.set({ reconnectAttempts: 0 });
+  if (chrome.alarms) await chrome.alarms.clear(RECONNECT_ALARM);
+}
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name !== RECONNECT_ALARM || nativePort) return;
+  lastPassiveAttempt = Date.now();
+  try {
+    void ensurePort(false);
+  } catch (err) {
+    console.warn("[PeekPin] reconnect failed:", err);
+    void scheduleReconnect();
+  }
+});
+
+async function handleNativeMessage(message) {
+  if (!message || typeof message !== "object") return;
+  switch (message.type) {
+    case "ping":
+      void postToNative({ type: "pong" });
+      break;
+    case "startPick": {
+      const attempt = beginPickAttempt();
+      // 同一个浏览器里每个账号配置各有一份扩展，都会收到；只有窗口在前台的那个接手。
+      if (await waitForFocus(FOCUS_WAIT_MS) && isAttemptActive(attempt)) {
+        await startPickInFocusedTab({ attempt });
+      }
+      break;
+    }
+    case "cancelPick":
+      await cancelCurrentPick();
+      break;
+    case "detachTab":
+      if (typeof message.tabID === "number") {
+        await detachTabToWindow(message);
+      }
+      break;
+    case "confirmDetachSource":
+      if (typeof message.tabID === "number" && typeof message.requestID === "string") {
+        const inspection = await inspectDetachSource(message).catch(() => ({ reason: "sourceUnverified" }));
+        await postToNative({ type: "detachSourceResult", requestID: message.requestID, ok: !inspection.reason });
+      }
+      break;
+    case "mirrorResend":
+    case "mirrorStop":
+      if (typeof message.mirrorID === "string") {
+        await forwardMirrorCommand(message.mirrorID, message.type === "mirrorResend" ? "PIN_MIRROR_RESEND" : "PIN_MIRROR_STOP");
+      }
+      break;
+    case "mirrorInput":
+      if (typeof message.mirrorID === "string" && typeof message.mid === "number" && message.input && typeof message.input === "object") {
+        await forwardMirrorCommand(message.mirrorID, "PIN_MIRROR_INPUT", { mid: message.mid, input: message.input });
+      }
+      break;
+    case "mirrorClick":
+      if (typeof message.mirrorID === "string" && typeof message.mid === "number") {
+        await forwardMirrorCommand(message.mirrorID, "PIN_MIRROR_INPUT", { mid: message.mid, input: { kind: "click" } });
+      }
+      break;
+    case "collectSession":
+      if (typeof message.requestID === "string" && isWebURL(message.url)) {
+        const sourceTabID = typeof message.sourceTabID === "number" ? message.sourceTabID : null;
+        const session = await collectSessionFor(message.url, sourceTabID);
+        void postToNative({ type: "sessionSnapshot", requestID: message.requestID, session });
+      }
+      break;
+  }
+}
+
+/// 卡片要求重新同步登录：按网址取 Cookie；Web Storage 只能从打开着的同源标签页里读，没有就不带。
+/// 同一浏览器里每个账号配置各有一份扩展，主应用只把请求发给钉住时的那个，所以这里不用再判断账号。
+/// sessionStorage 是每个标签页各一份（同站点的两个标签页可以登着不同账号），只从钉住时的标签页 `sourceTabID` 读，
+/// 而且它还停在同一个源上；那个标签页没了就不带，免得把卡片切到别的标签页的账号。localStorage 同源共用，任一同源标签页都行。
+async function collectSessionFor(url, sourceTabID) {
+  try {
+    const cookies = await collectCookies(cookieSourceURLs(url, url, []));
+    const origin = new URL(url).origin;
+    const sourceTab = await sameOriginTab(sourceTabID, origin);
+    const storageTab = sourceTab || (await anySameOriginTab(origin));
+    const storage = storageTab ? await readWebStorage(storageTab.id, origin) : null;
+    return {
+      cookies,
+      localStorage: storage?.localStorage || {},
+      sessionStorage: (sourceTab && storage?.sessionStorage) || {}
+    };
+  } catch (err) {
+    console.warn("[PeekPin] collectSession failed:", err);
+    return null;
+  }
+}
+
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return null; }
+}
+
+/// 编号为 `tabID` 的标签页，还停在 `origin` 上时才返回。
+async function sameOriginTab(tabID, origin) {
+  if (typeof tabID !== "number") return null;
+  try {
+    const tab = await chrome.tabs.get(tabID);
+    return originOf(tab.url) === origin ? tab : null;
+  } catch {
+    return null;
+  }
+}
+
+async function anySameOriginTab(origin) {
+  const tabs = await chrome.tabs.query({ windowType: "normal" });
+  return tabs.find((t) => typeof t.id === "number" && originOf(t.url) === origin) || null;
+}
+
+/// 在页面里读 Web Storage。页面此刻不在 `expectedOrigin` 上就不读：tabs.get 查到的地址和真正注入时的页面之间，标签页可能刚跳到别的网站。
+async function readWebStorage(tabId, expectedOrigin) {
+  try {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (origin) => location.origin === origin
+        ? { localStorage: { ...localStorage }, sessionStorage: { ...sessionStorage } }
+        : null,
+      args: [expectedOrigin]
+    });
+    return result?.result || null;
+  } catch (err) {
+    console.warn("[PeekPin] read storage failed:", err);
+    return null;
+  }
+}
+
+async function thisProfileHasFocus() {
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    return Boolean(win && win.focused);
+  } catch {
+    return false;
+  }
+}
+
+async function waitForFocus(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await thisProfileHasFocus()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+function isWebURL(url) {
+  return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
+}
+
+/// 用户眼前的那个标签页（拿到焦点的窗口里的当前标签页）。不去别的窗口里找：
+/// 前台是设置页这类选不了的页面时，在后台窗口里开始选区用户看不到。
+async function focusedTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab && typeof tab.id === "number" ? tab : null;
+}
+
+async function flashErrorBadge(tabId) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#D93829" });
+    await chrome.action.setBadgeText({ tabId, text: "!" });
+    setTimeout(() => {
+      void chrome.action.setBadgeText({ tabId, text: "" });
+    }, 2000);
+  } catch {
+    // 忽略关闭的标签页
+  }
+}
+
+// 选区记录：正在哪个标签页选区（pickingTabID），是哪一次（pickID）。存在 session 存储里，Service Worker 被回收重启后还能找到。
+// 读改写都经 withPickState 排队：开始选区要注入、打开好几步，期间刷新、切标签页、页面自己取消的处理会在 await 之间交错，
+// 不排队的话会拿着过期的记录写回去（取消处理读到空，之后旧编号又被写回）。
+let pickQueue = Promise.resolve();
+// 在途开始请求的代次：从收到 startPick（等焦点 / 找当前标签页 / 注入脚本）就开始追踪，
+// 取消、切标签页、导航或新请求到来时使旧请求失效，迟到的异步返回不再写记录也不再发 PIN_TOGGLE_PICK。
+let pickAttemptSeq = 0;
+let activePickAttempt = null;
+
+function beginPickAttempt(tabID = null) {
+  if (activePickAttempt) activePickAttempt.cancelReason = "superseded";
+  const attempt = {
+    seq: ++pickAttemptSeq,
+    tabID: typeof tabID === "number" ? tabID : null,
+    invalidatedTabs: new Set(),
+    cancelReason: null
+  };
+  activePickAttempt = attempt;
+  return attempt;
+}
+
+function isAttemptActive(attempt, tabID = null) {
+  if (!activePickAttempt || activePickAttempt.seq !== attempt.seq) return false;
+  const resolvedTabID = typeof tabID === "number" ? tabID : attempt.tabID;
+  if (typeof resolvedTabID === "number" && attempt.invalidatedTabs.has(resolvedTabID)) return false;
+  return true;
+}
+
+function bindAttemptTab(attempt, tabID) {
+  if (activePickAttempt && activePickAttempt.seq === attempt.seq) {
+    attempt.tabID = tabID;
+  }
+}
+
+function clearAttempt(attempt) {
+  if (activePickAttempt && activePickAttempt.seq === attempt.seq) {
+    activePickAttempt = null;
+  }
+}
+
+function invalidateAllPickAttempts(reason) {
+  if (activePickAttempt) activePickAttempt.cancelReason = reason;
+  pickAttemptSeq += 1;
+  activePickAttempt = null;
+}
+
+function invalidatePickAttemptForTab(tabID) {
+  if (!activePickAttempt) return;
+  if (activePickAttempt.tabID === tabID) {
+    invalidateAllPickAttempts("tabEvent");
+  } else if (activePickAttempt.tabID === null) {
+    activePickAttempt.invalidatedTabs.add(tabID);
+  }
+}
+
+function invalidatePickAttemptExceptTab(tabID) {
+  if (!activePickAttempt) return;
+  if (activePickAttempt.tabID === null || activePickAttempt.tabID !== tabID) {
+    invalidateAllPickAttempts("tabEvent");
+  }
+}
+
+function withPickState(fn) {
+  const run = pickQueue.then(fn, fn);
+  pickQueue = run.catch(() => {});
+  return run;
+}
+
+async function currentPick() {
+  const { pickingTabID, pickID } = await chrome.storage.session.get(["pickingTabID", "pickID"]);
+  return typeof pickingTabID === "number" ? { tabID: pickingTabID, pickID: pickID ?? null } : null;
+}
+
+/// 当前选区符合 `matches` 就结束它，返回结束的那条；没有选区或不符合返回 null。只在 withPickState 里调用。
+async function endPickIf(matches) {
+  const pick = await currentPick();
+  if (!pick || !matches(pick)) return null;
+  await chrome.storage.session.remove(["pickingTabID", "pickID"]);
+  showPickingIcon(pick.tabID, false);
+  return pick;
+}
+
+const IDLE_ICON = { 16: "icons/icon-16.png", 32: "icons/icon-32.png" };
+const PICKING_ICON = { 16: "icons/icon-picking-16.png", 32: "icons/icon-picking-32.png" };
+
+/// 选区中把那个标签页的工具栏图标换成实心版（和菜单栏图标一样），结束后换回。标签页已关闭时忽略。
+function showPickingIcon(tabId, picking) {
+  chrome.action.setIcon({ tabId, path: picking ? PICKING_ICON : IDLE_ICON }).catch(() => {});
+}
+
+async function startPickInTab(tab, { launchApp = false, attempt = beginPickAttempt(tab?.id) } = {}) {
+  if (!isAttemptActive(attempt, tab?.id)) {
+    if (attempt.cancelReason === "tabEvent" || (tab && attempt.invalidatedTabs.has(tab.id))) {
+      void postToNative({ type: "pickCancelled" });
+    }
+    return;
+  }
+  if (!tab || typeof tab.id !== "number") {
+    clearAttempt(attempt);
+    void postToNative({ type: "pickCancelled" });
+    return;
+  }
+  bindAttemptTab(attempt, tab.id);
+  // 先登记再注入：注入期间页面刷新、用户切走，都能找到这次选区并撤销，主应用收得到取消。
+  const pickID = crypto.randomUUID();
+  const registered = await withPickState(async () => {
+    if (!isAttemptActive(attempt, tab.id)) return false;
+    await chrome.storage.session.set({ pickingTabID: tab.id, pickID });
+    showPickingIcon(tab.id, true);
+    return true;
+  });
+  if (!registered) {
+    if (attempt.cancelReason === "tabEvent" || attempt.invalidatedTabs.has(tab.id)) {
+      void postToNative({ type: "pickCancelled" });
+    }
+    return;
+  }
+  try {
+    // 用户主动选区：主应用没在运行就拉起它，否则选完没处可钉。
+    await ensurePort(launchApp);
+    if (!isAttemptActive(attempt, tab.id)) {
+      await withPickState(() => endPickIf((pick) => pick.pickID === pickID));
+      return;
+    }
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content/mirror-runtime.js", "content/mirror.js", "content/picker.js"]
+    });
+    // 打开选区也排进队列：注入期间这次选区已被撤销，就不再在那个标签页里打开。
+    await withPickState(async () => {
+      if (!isAttemptActive(attempt, tab.id)) {
+        await endPickIf((pick) => pick.pickID === pickID);
+        return;
+      }
+      if ((await currentPick())?.pickID !== pickID) return;
+      clearAttempt(attempt);
+      await chrome.tabs.sendMessage(tab.id, { type: "PIN_TOGGLE_PICK", tabID: tab.id, pickID });
+    });
+  } catch (err) {
+    console.warn("[PeekPin] unable to inject picker:", err);
+    // 只撤销这一次登记的；已被刷新、切标签页撤销过的，主应用已经收到过取消。
+    const ended = await withPickState(() => endPickIf((pick) => pick.pickID === pickID));
+    if (ended) void postToNative({ type: "pickCancelled" });
+    await flashErrorBadge(tab.id);
+  } finally {
+    clearAttempt(attempt);
+  }
+}
+
+async function startPickInFocusedTab(options = {}) {
+  const attempt = options.attempt ?? beginPickAttempt();
+  const tab = await focusedTab();
+  if (!isAttemptActive(attempt, tab?.id)) {
+    if (attempt.cancelReason === "tabEvent" || (tab && attempt.invalidatedTabs.has(tab.id))) {
+      void postToNative({ type: "pickCancelled" });
+    }
+    return;
+  }
+  if (!tab || !isWebURL(tab.url)) {
+    clearAttempt(attempt);
+    void postToNative({ type: "pickCancelled" });
+    if (tab) await flashErrorBadge(tab.id);
+    return;
+  }
+  await startPickInTab(tab, { ...options, attempt });
+}
+
+/// 取消正在进行的选区：选区开在哪个标签页就发给哪个（用户可能已经切到别的窗口）。
+async function cancelCurrentPick() {
+  invalidateAllPickAttempts("host");
+  await withPickState(async () => {
+    const ended = await endPickIf(() => true);
+    const tabID = ended ? ended.tabID : (await focusedTab())?.id;
+    if (typeof tabID !== "number") return;
+    try {
+      await chrome.tabs.sendMessage(tabID, ended ? { type: "PIN_CANCEL_PICK", pickID: ended.pickID } : { type: "PIN_CANCEL_PICK" });
+    } catch {
+      // 内容脚本未注入时无需处理
+    }
+  });
+}
+
+/// 镜像会话在哪个标签页里。存在 session 存储里：Service Worker 被回收重启后还能找到。
+/// 每个会话单独一个键：几个镜像同时登记时不会互相覆盖（读整张表改了再写回会丢掉别人刚写的）。
+const MIRROR_KEY_PREFIX = "mirrorTab:";
+const mirrorKey = (mirrorID) => MIRROR_KEY_PREFIX + mirrorID;
+
+async function mirrorTab(mirrorID) {
+  const key = mirrorKey(mirrorID);
+  const stored = await chrome.storage.session.get(key);
+  return typeof stored[key] === "number" ? stored[key] : null;
+}
+
+async function rememberMirrorTab(mirrorID, tabID) {
+  await chrome.storage.session.set({ [mirrorKey(mirrorID)]: tabID });
+}
+
+async function forgetMirrorTabs(mirrorIDs) {
+  if (mirrorIDs.length > 0) await chrome.storage.session.remove(mirrorIDs.map(mirrorKey));
+}
+
+async function mirrorsInTab(tabID) {
+  const all = await chrome.storage.session.get(null);
+  return Object.keys(all)
+    .filter((key) => key.startsWith(MIRROR_KEY_PREFIX) && all[key] === tabID)
+    .map((key) => key.slice(MIRROR_KEY_PREFIX.length));
+}
+
+function postMirrorDetached(mirrorID, reason) {
+  void postToNative({ type: "mirrorEvent", mirror: { kind: "detached", mirrorID, seq: 0, reason, sentAt: Date.now() } });
+}
+
+/// 把主应用的重发、点击、停止指令交给镜像所在标签页里的内容脚本。
+/// 会话已经不在了（浏览器重启过、页面里的会话没了、标签页没了）就告诉主应用镜像已失效，卡片马上改为自己打开网址。
+async function forwardMirrorCommand(mirrorID, type, extra = {}) {
+  const tabID = await mirrorTab(mirrorID);
+  let delivered = false;
+  if (tabID !== null) {
+    try {
+      const reply = await chrome.tabs.sendMessage(tabID, { ...extra, type, mirrorID });
+      delivered = Boolean(reply && reply.ok);
+    } catch {
+      delivered = false;
+    }
+  }
+  // 停止只是让页面里的会话停下来（见 mirror.js 的 pauseSession），路由留着：卡片从独立登录切回共享登录时，
+  // 重发还要送到这个标签页。标签页关了或换页时路由随 detachMirrorsInTab 一起清掉。
+  if (type === "PIN_MIRROR_STOP") return;
+  if (!delivered) {
+    await forgetMirrorTabs([mirrorID]);
+    postMirrorDetached(mirrorID, "sessionGone");
+  }
+}
+
+async function inspectDetachSource({ type, tabID, sourceDocumentID, sourcePageURL, mirrorID, selector }) {
+  const [top] = await chrome.scripting.executeScript({
+    target: { tabId: tabID, frameIds: [0] },
+    args: [selector || null],
+    func: (selector) => {
+      const rect = selector && document.querySelector(selector)?.getBoundingClientRect();
+      const anchorViewportRect = rect?.width && rect?.height
+        ? { left: rect.left / innerWidth, top: rect.top / innerHeight, width: rect.width / innerWidth, height: rect.height / innerHeight }
+        : null;
+      return { url: location.href, anchorViewportRect };
+    }
+  });
+  if (sourceDocumentID && top?.documentId !== sourceDocumentID) return { reason: "sourceChanged" };
+  if (sourcePageURL && top?.result?.url !== sourcePageURL) return { reason: "sourceChanged" };
+  if (!sourceDocumentID || (type === "confirmDetachSource" && !sourcePageURL)) {
+    if (!mirrorID || await mirrorTab(mirrorID) !== tabID) return { reason: "sourceUnverified" };
+    const target = top?.documentId ? { documentId: top.documentId } : { frameId: 0 };
+    const session = await chrome.tabs.sendMessage(tabID, { type: "PIN_MIRROR_HAS_SESSION", mirrorID }, target);
+    if (!session?.ok || !session.originURL || session.originURL !== top?.result?.url) return { reason: "sourceUnverified" };
+  }
+  return { anchorViewportRect: top?.result?.anchorViewportRect || undefined };
+}
+
+async function detachTabToWindow(message) {
+  const { tabID, requestID } = message;
+  const reply = (fields) => postToNative({ type: "detachResult", requestID, tabID, ...fields });
+  try {
+    const before = await inspectDetachSource(message);
+    if (before.reason) return await reply({ ok: false, reason: before.reason });
+    const created = await chrome.windows.create({ tabId: tabID, focused: false });
+    const pageZoom = await chrome.tabs.getZoom(tabID);
+    // 移动标签页也会让出执行权，期间用户可能导航；只把仍属于原文档的窗口交回应用。
+    const after = await inspectDetachSource(message);
+    if (after.reason) return await reply({ ok: false, reason: after.reason });
+    const { left, top, width, height } = created;
+    const window = [left, top, width, height].every(Number.isFinite) ? { left, top, width, height } : undefined;
+    await reply({ ok: Boolean(window), window, pageZoom, anchorViewportRect: after.anchorViewportRect });
+  } catch (err) {
+    console.warn("[PeekPin] detachTab failed:", err);
+    await reply({ ok: false });
+  }
+}
+
+/// 粗略的「同一站点」：比较主机名最后两段（`co.uk` 这类两级后缀比最后三段）。
+function siteOf(hostname) {
+  const host = hostname.toLowerCase();
+  // IP 地址没有「站点」，只认完全相同的地址（否则 10.0.1.5 和 192.168.1.5 都会变成 "1.5"）。
+  if (host.includes(":") || /^\d+(\.\d+){3}$/.test(host)) return host;
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length <= 2) return labels.join(".");
+  const secondLevel = labels[labels.length - 2];
+  const tld = labels[labels.length - 1];
+  const keep = tld.length === 2 && ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"].includes(secondLevel) ? 3 : 2;
+  return labels.slice(-keep).join(".");
+}
+
+/// 要带去卡片的 Cookie 来源：标签页真实地址、选区给的地址，以及页面调用过的同站点接口域名（例如 api.example.com）。
+function cookieSourceURLs(tabURL, payloadURL, relatedOrigins) {
+  const urls = [];
+  let site = null;
+  try {
+    const tab = new URL(tabURL);
+    site = siteOf(tab.hostname);
+    urls.push(tab.href);
+  } catch {
+    return urls;
+  }
+  const sameSite = (value) => {
+    try {
+      const u = new URL(value);
+      return (u.protocol === "https:" || u.protocol === "http:") && siteOf(u.hostname) === site;
+    } catch {
+      return false;
+    }
+  };
+  if (isWebURL(payloadURL) && sameSite(payloadURL)) urls.push(payloadURL);
+  for (const origin of (Array.isArray(relatedOrigins) ? relatedOrigins : []).slice(0, MAX_RELATED_ORIGINS)) {
+    if (sameSite(origin)) urls.push(origin + "/");
+  }
+  return Array.from(new Set(urls));
+}
+
+async function collectCookies(urls, storeId) {
+  const seen = new Map();
+  for (const url of urls) {
+    try {
+      const query = storeId ? { url, storeId } : { url };
+      for (const c of await chrome.cookies.getAll(query)) {
+        const key = `${c.name}|${c.domain}|${c.path}`;
+        if (seen.has(key)) continue;
+        seen.set(key, {
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path || "/",
+          expiresAt: typeof c.expirationDate === "number" ? c.expirationDate : null,
+          isSecure: Boolean(c.secure),
+          isHTTPOnly: Boolean(c.httpOnly),
+          sameSite: c.sameSite || null
+        });
+      }
+    } catch (err) {
+      console.warn("[PeekPin] cookies.getAll failed:", url, err);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+chrome.action.onClicked.addListener((tab) => {
+  void startPickInTab(tab, { launchApp: true });
+});
+
+chrome.commands.onCommand.addListener((command) => {
+  if (command === "toggle-pick") {
+    void startPickInFocusedTab({ launchApp: true });
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  void ensureProfileID();
+  passiveConnect();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  passiveConnect();
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+    passiveConnect();
+  }
+});
+
+chrome.tabs.onActivated.addListener((info) => {
+  passiveConnect();
+  invalidatePickAttemptExceptTab(info.tabId);
+  void withPickState(async () => {
+    const ended = await endPickIf((pick) => pick.tabID !== info.tabId);
+    if (!ended) return;
+    try {
+      await chrome.tabs.sendMessage(ended.tabID, { type: "PIN_CANCEL_PICK", pickID: ended.pickID });
+    } catch {
+      // 原标签页可能已关闭、跳转，或选区脚本还没注入完
+    }
+    void postToNative({ type: "pickCancelled" });
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  invalidatePickAttemptForTab(tabId);
+  void withPickState(async () => {
+    if (await endPickIf((pick) => pick.tabID === tabId)) void postToNative({ type: "pickCancelled" });
+  });
+  void detachMirrorsInTab(tabId, "tabClosed");
+});
+
+// 整页刷新、跳到别的网址时内容脚本跟着页面销毁，来不及自己说一声；单页应用的站内跳转不触发 loading，由内容脚本自己处理。
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status !== "loading") return;
+  invalidatePickAttemptForTab(tabId);
+  void detachMirrorsInTab(tabId, "navigated");
+  void endPickInNavigatedTab(tabId);
+});
+
+/// 选区所在的页面换掉了：选区界面随旧页面一起没了，主应用还以为在选区，告诉它已取消。
+/// 万一是没换文档的站内跳转，选区界面还在，也一并关掉，两边保持一致。
+async function endPickInNavigatedTab(tabId) {
+  await withPickState(async () => {
+    const ended = await endPickIf((pick) => pick.tabID === tabId);
+    if (!ended) return;
+    void postToNative({ type: "pickCancelled" });
+    try {
+      await chrome.tabs.sendMessage(tabId, { type: "PIN_CANCEL_PICK", pickID: ended.pickID });
+    } catch {
+      // 旧页面的内容脚本已经没了
+    }
+  });
+}
+
+/// 标签页关了或换页了：里面的镜像都断了，告诉主应用（卡片改为自己打开网址），并忘掉这些会话。
+async function detachMirrorsInTab(tabId, reason) {
+  const ids = await mirrorsInTab(tabId);
+  await forgetMirrorTabs(ids);
+  for (const mirrorID of ids) postMirrorDetached(mirrorID, reason);
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== "object") return;
+  // 只认自己注入到网页标签页里的内容脚本发来的消息。
+  if (sender.id !== chrome.runtime.id || !sender.tab) return;
+
+  if (message.type === "PIN_COMMIT_TARGET") {
+    (async () => {
+      const profileID = await ensureProfileID();
+      const tabID = sender.tab.id ?? null;
+      const tabURL = sender.tab.url;
+      // Cookie 按标签页的真实地址取，不信任页面里算出来的地址；只额外带上同站点的地址。
+      const urls = cookieSourceURLs(tabURL, message.payload?.url, message.relatedOrigins);
+      const cookies = await collectCookies(urls, sender.tab.cookieStoreId);
+      let initialZoom = 1.0;
+      if (typeof tabID === "number") {
+        try {
+          initialZoom = await chrome.tabs.getZoom(tabID);
+        } catch {
+          initialZoom = 1.0;
+        }
+      }
+      const payload = {
+        ...message.payload,
+        profileID,
+        sourceTabID: tabID,
+        sourceDocumentID: sender.documentId,
+        sourcePageURL: sender.url ?? tabURL,
+        initialZoom,
+        session: {
+          cookies,
+          localStorage: message.localStorage || {},
+          sessionStorage: message.sessionStorage || {}
+        }
+      };
+      const ok = await postToNative({ type: "pinWebTarget", payload }, { launchApp: true });
+      sendResponse({ ok });
+    })();
+    return true;
+  }
+
+  if (message.type === "PIN_MIRROR_EVENT") {
+    const event = message.event;
+    if (event && typeof event.mirrorID === "string" && typeof sender.tab.id === "number") {
+      if (event.kind === "detached") void forgetMirrorTabs([event.mirrorID]);
+      else void rememberMirrorTab(event.mirrorID, sender.tab.id);
+      void postToNative({ type: "mirrorEvent", mirror: event });
+    }
+    return;
+  }
+
+  if (message.type === "PIN_PICK_CANCELLED") {
+    const tabID = sender.tab.id;
+    const pickID = typeof message.pickID === "string" ? message.pickID : null;
+    void withPickState(async () => {
+      const ended = await endPickIf((pick) => pick.tabID === tabID && (pickID === null || pick.pickID === pickID));
+      if (ended) void postToNative({ type: "pickCancelled" });
+    });
+    sendResponse({ ok: true });
+  }
+});
+
+// Service Worker 被唤醒时试着连一次（不拉起主应用），让主应用的快捷键能反向触发选区。
+passiveConnect();
