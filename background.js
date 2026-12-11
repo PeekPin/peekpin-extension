@@ -74,16 +74,23 @@ async function postToNative(message, { launchApp = false } = {}) {
   }
 }
 
+/// 后台自己发起的连接（不拉起主应用）。宿主不在或不认这个扩展时连接会立刻断开，
+/// 失败只记一笔：onDisconnect 已经排好了下次重连。
+function connectInBackground() {
+  try {
+    ensurePort(false).catch((err) => console.warn("[PeekPin] background connect failed:", err));
+  } catch (err) {
+    console.warn("[PeekPin] background connect failed:", err);
+    void scheduleReconnect();
+  }
+}
+
 function passiveConnect() {
   if (nativePort) return;
   const now = Date.now();
   if (now - lastPassiveAttempt < PASSIVE_RETRY_MS) return;
   lastPassiveAttempt = now;
-  try {
-    void ensurePort(false);
-  } catch (err) {
-    console.warn("[PeekPin] passive connect failed:", err);
-  }
+  connectInBackground();
 }
 
 async function scheduleReconnect() {
@@ -103,12 +110,7 @@ async function markConnected() {
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm.name !== RECONNECT_ALARM || nativePort) return;
   lastPassiveAttempt = Date.now();
-  try {
-    void ensurePort(false);
-  } catch (err) {
-    console.warn("[PeekPin] reconnect failed:", err);
-    void scheduleReconnect();
-  }
+  connectInBackground();
 });
 
 async function handleNativeMessage(message) {
