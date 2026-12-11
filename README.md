@@ -27,7 +27,7 @@ See [PRIVACY.md](./PRIVACY.md) for the full breakdown of every permission.
 
 ```text
 .
-├── manifest.json             # MV3 manifest (its "key" pins the dev extension ID)
+├── manifest.json             # MV3 manifest (its "key" pins the store extension ID)
 ├── background.js             # Service worker: Native Messaging bridge, tab detach & session collection
 ├── content/
 │   ├── picker.js             # In-page element hover/drag picker & CSS selector generator
@@ -53,7 +53,7 @@ See [PRIVACY.md](./PRIVACY.md) for the full breakdown of every permission.
 
 1. Build and launch the PeekPin macOS app once. On launch it registers the Native Messaging host `com.peekpin.bridge` with Chrome.
 2. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and choose this directory.
-3. The `"key"` in `manifest.json` gives the unpacked extension the fixed ID `klldflkababhbanpjampljdlaekaiohp`, which is the ID the PeekPin app allows to connect. Keep it in the manifest, or the bridge will refuse the connection.
+3. The `"key"` in `manifest.json` is the Chrome Web Store public key, so the unpacked extension gets the same ID as the store build, `nopmmmjkkhkeebpihcfldiejmkcbocnb` — the only ID the PeekPin app allows to connect. Keep it in the manifest, or the bridge will refuse the connection.
 
 ## Packaging for the Chrome Web Store
 
@@ -63,7 +63,7 @@ No build step or dependencies are needed — only Node.js and `zip`:
 node scripts/package.mjs        # → dist/peekpin-extension-<version>.zip
 ```
 
-The script copies the runtime files, strips the dev `"key"` (the store assigns its own ID), and refuses to package if any runtime script contains a network request or dynamic code execution.
+The script copies the runtime files, strips the `"key"` (the store rejects uploads that carry one), and refuses to package if any runtime script contains a network request or dynamic code execution.
 
 ## Requirements
 

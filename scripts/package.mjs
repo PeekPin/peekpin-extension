@@ -2,8 +2,8 @@
 // Builds the zip uploaded to the Chrome Web Store:
 //   node scripts/package.mjs [out.zip]        (default: dist/peekpin-extension-<version>.zip)
 //
-// The repo's manifest.json keeps a "key" so unpacked dev builds get the fixed ID the PeekPin app trusts;
-// the store assigns its own ID and rejects manifests that carry one, so it is stripped here.
+// The repo's manifest.json carries the store item's public key as "key" so unpacked dev builds get the store ID;
+// the store rejects uploads whose manifest has a "key", so it is stripped here.
 // The build also fails if runtime scripts gain network or dynamic-code calls, which PRIVACY.md promises never to make.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
