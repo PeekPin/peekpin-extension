@@ -7,7 +7,7 @@
 (() => {
   if (window.__peekPinMirror) return;
 
-  const { attributes: attrs, inputKinds: kinds, containsAcrossShadow: isInsideTarget,
+  const { attributes: attrs, inputKinds: kinds, dom, containsAcrossShadow: isInsideTarget,
     parentElementAcrossShadow: parentAcrossShadow } = window.__pinMirrorRuntime;
   const sessions = new Map();
   // 源页面节点 → 镜像编号。只记在这里，不往网页 DOM 里写东西。
@@ -657,25 +657,32 @@
     }
   }
 
+  /// 画布换成截图：先抄画布自己的属性（去掉不安全的和 src/srcset），最后才写 src，网页给画布加的 src 属性盖不掉截图。
   function canvasToImg(orig, copy, dataURL) {
     const img = document.createElement("img");
-    img.setAttribute("src", dataURL);
-    for (const a of Array.from(copy.attributes)) img.setAttribute(a.name, a.value);
+    for (const a of Array.from(dom.attributes(copy) || [])) {
+      const name = String(a.name).toLowerCase();
+      if (name === "src" || name === "srcset") continue;
+      img.setAttribute(a.name, a.value);
+    }
+    stripUnsafeAttrs(img);
     if (typeof orig.width === "number") img.setAttribute("width", String(orig.width));
     if (typeof orig.height === "number") img.setAttribute("height", String(orig.height));
+    img.setAttribute("src", dataURL);
     return img;
   }
 
   function collectCanvases(root, out = []) {
     if (!root || out.length >= MAX_CANVAS_PER_SESSION) return out;
-    if (root.tagName === "CANVAS") out.push(root);
-    if (root.shadowRoot && root.shadowRoot.children) {
-      const sKids = root.shadowRoot.children;
+    if (dom.tagName(root) === "CANVAS") out.push(root);
+    const shadow = dom.shadowRoot(root);
+    if (shadow && shadow.children) {
+      const sKids = shadow.children;
       for (let i = 0; i < sKids.length && out.length < MAX_CANVAS_PER_SESSION; i++) {
         collectCanvases(sKids[i], out);
       }
     }
-    const kids = root.children;
+    const kids = dom.children(root);
     if (kids) {
       for (let i = 0; i < kids.length && out.length < MAX_CANVAS_PER_SESSION; i++) {
         collectCanvases(kids[i], out);
@@ -698,13 +705,11 @@
       if (session.canvasSnapshots.get(canvas) === url) continue;
       session.canvasSnapshots.set(canvas, url);
       const copy = canvas.cloneNode(false);
+      stripUnsafeAttrs(copy);
       copy.setAttribute(attrs.mid, String(midOf(canvas)));
-      for (const attr of Array.from(copy.attributes)) {
-        if (attr.name.toLowerCase().startsWith("on")) copy.removeAttribute(attr.name);
-      }
       const img = canvasToImg(canvas, copy, url);
       if (canvas === session.target) markTarget(img, session);
-      patches.push({ mid: midOf(canvas), html: img.outerHTML });
+      patches.push({ mid: midOf(canvas), html: dom.outerHTML(img) });
     }
     return patches;
   }
@@ -728,7 +733,81 @@
 
   // MARK: - 序列化
 
-  const DROP_TAGS = new Set(["SCRIPT", "NOSCRIPT", "TEMPLATE"]);
+  // 不进镜像的元素：脚本、会改写整页地址或跳转的 <meta>/<base>，以及按原样输出文本、能拼出闭合标签的旧式标签。
+  // 比较前一律转大写：SVG 里的 <script> 的 tagName 是小写。
+  const DROP_TAGS = new Set(["SCRIPT", "NOSCRIPT", "TEMPLATE", "META", "BASE", "XMP", "NOEMBED", "NOFRAMES", "PLAINTEXT"]);
+  // 嵌入别的文档或插件的元素：换成同尺寸的空占位，不在卡片里加载。
+  const EMBED_TAGS = new Set(["IFRAME", "FRAME", "FRAMESET", "OBJECT", "EMBED", "APPLET", "PORTAL", "FENCEDFRAME"]);
+  // 值是地址的属性：只放行 http(s)、mailto/tel、图片 data: 和相对地址。
+  const URL_ATTRS = new Set(["href", "src", "action", "xlink:href", "poster", "background", "cite", "longdesc", "lowsrc", "dynsrc", "manifest"]);
+  // 本身就会另开文档、改提交地址或发请求的属性，不管值是什么都去掉。
+  const DROP_ATTRS = new Set(["srcdoc", "formaction", "ping", "http-equiv", "attributionsrc"]);
+  // 祖先链上不相干的兄弟只留这些属性做隐藏占位（:nth-child 这类按位置算的样式照旧成立）。
+  const STUB_ATTRS = new Set(["id", "class", "style", "role"]);
+  const SAFE_DATA_URL = /^data:image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)[;,]/;
+  const nativeRemoveAttribute = typeof Element === "function" ? Element.prototype.removeAttribute : null;
+
+  function removeAttr(el, name) {
+    if (nativeRemoveAttribute) nativeRemoveAttribute.call(el, name);
+    else el.removeAttribute(name);
+  }
+
+  /// 地址属性的值能不能留：先去掉浏览器解析时会忽略的空白和控制字符（`java\tscript:` 照样是 javascript:）。
+  function isSafeURLValue(value) {
+    const v = String(value).replace(/[\u0000-\u0020\u007f-\u009f]/g, "").toLowerCase();
+    const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
+    if (!scheme) return true;
+    if (scheme === "http" || scheme === "https" || scheme === "mailto" || scheme === "tel") return true;
+    return scheme === "data" && SAFE_DATA_URL.test(v);
+  }
+
+  function shouldDrop(el) {
+    const tag = dom.tagName(el);
+    if (DROP_TAGS.has(tag)) return true;
+    // 正文里的 <link> 只留样式表；preload、prefetch 这类只会在卡片里多发请求。
+    if (tag === "LINK") return !/(^|\s)stylesheet(\s|$)/i.test(el.getAttribute("rel") || "");
+    return false;
+  }
+
+  function escapeStyleText(css) {
+    return String(css).replace(/<\/style/gi, "<\\/style");
+  }
+
+  /// 只留 `keep` 里的属性。
+  function keepOnlyAttrs(el, keep) {
+    const list = Array.from(dom.attributes(el) || []);
+    for (const attr of list) {
+      if (!keep.has(String(attr.name).toLowerCase())) removeAttr(el, attr.name);
+    }
+  }
+
+  /// 只带标签名（嵌入元素换成 <div>）和占位属性的浅拷贝。
+  function inertShallowClone(el) {
+    const tag = dom.tagName(el);
+    const copy = EMBED_TAGS.has(tag) ? document.createElement("div") : el.cloneNode(false);
+    if (EMBED_TAGS.has(tag)) {
+      for (const attr of Array.from(dom.attributes(el) || [])) {
+        if (STUB_ATTRS.has(String(attr.name).toLowerCase())) copy.setAttribute(attr.name, attr.value);
+      }
+    }
+    keepOnlyAttrs(copy, STUB_ATTRS);
+    return copy;
+  }
+
+  /// 嵌入元素的替身：同 id/class/style、按源页面里的实际尺寸撑开的空 <div>。
+  function embedPlaceholder(orig, copy) {
+    const ph = document.createElement("div");
+    for (const attr of Array.from(dom.attributes(copy) || [])) {
+      const name = String(attr.name).toLowerCase();
+      if (STUB_ATTRS.has(name) || name === attrs.mid) ph.setAttribute(attr.name, attr.value);
+    }
+    let rect = null;
+    try { rect = orig.getBoundingClientRect(); } catch {}
+    if (rect && rect.width > 0) ph.style.setProperty("width", rect.width + "px", "important");
+    if (rect && rect.height > 0) ph.style.setProperty("height", rect.height + "px", "important");
+    ph.style.setProperty("display", "inline-block", "important");
+    return ph;
+  }
   // 常见行内与矢量叶节点不会自带滚动条：scrollTop/Left 为 0 时跳过 scrollHeight/clientHeight 布局查询。
   const NON_SCROLLABLE_TAGS = new Set([
     "SPAN", "A", "IMG", "BR", "HR", "B", "I", "EM", "STRONG", "SMALL", "SUB", "SUP", "LABEL", "OPTION",
@@ -736,13 +815,11 @@
   ]);
 
   function stripUnsafeAttrs(el) {
-    const attrList = el.attributes;
-    if (!attrList || !attrList.length) return;
-    for (let i = attrList.length - 1; i >= 0; i--) {
-      const attr = attrList[i];
-      const name = attr.name.toLowerCase();
-      if (name.startsWith("on")) el.removeAttribute(attr.name);
-      else if ((name === "href" || name === "src" || name === "action") && /^\s*javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
+    const list = Array.from(dom.attributes(el) || []);
+    for (const attr of list) {
+      const name = String(attr.name).toLowerCase();
+      if (name.startsWith("on") || DROP_ATTRS.has(name)) removeAttr(el, attr.name);
+      else if (URL_ATTRS.has(name) && !isSafeURLValue(attr.value)) removeAttr(el, attr.name);
     }
   }
 
@@ -762,7 +839,12 @@
     copy.setAttribute(attrs.mid, String(midOf(orig)));
     stripUnsafeAttrs(copy);
 
-    const tag = orig.tagName;
+    const tag = dom.tagName(orig);
+    if (EMBED_TAGS.has(tag)) {
+      const ph = embedPlaceholder(orig, copy);
+      if (copy.replaceWith) copy.replaceWith(ph);
+      return ph;
+    }
     const origScrollTop = typeof orig.scrollTop === "number" ? orig.scrollTop : 0;
     const origScrollLeft = typeof orig.scrollLeft === "number" ? orig.scrollLeft : 0;
     // cloneNode 不会拷贝滚动位置：把可滚容器的 scrollTop/scrollLeft 写入属性，供卡片载入和打补丁后恢复。
@@ -807,6 +889,9 @@
           }
         }
         break;
+      case "STYLE":
+        copy.textContent = escapeStyleText(copy.textContent || "");
+        break;
       case "CANVAS": {
         if (session) session.hasCanvas = true;
         const dataURL = encodeCanvas(orig);
@@ -820,13 +905,13 @@
       }
     }
 
-    const origKids = orig.children;
-    const copyKids = copy.children;
+    const origKids = dom.children(orig);
+    const copyKids = dom.children(copy);
     if (origKids && copyKids) {
       let copyIdx = 0;
       for (let i = 0; i < origKids.length && copyIdx < copyKids.length; i++) {
         const copyKid = copyKids[copyIdx];
-        if (DROP_TAGS.has(copyKid.tagName)) {
+        if (shouldDrop(copyKid)) {
           copyKid.remove();
           continue;
         }
@@ -840,8 +925,9 @@
     }
 
     // Web Component 的显示内容在 shadow root 里，克隆带不走：递归 prepare 给内部节点也编 mid，写成声明式 shadow DOM。
-    if (orig.shadowRoot) {
-      observeShadowRoot(session, orig.shadowRoot);
+    const shadowRoot = dom.shadowRoot(orig);
+    if (shadowRoot) {
+      observeShadowRoot(session, shadowRoot);
       const tpl = document.createElement("template");
       tpl.setAttribute("shadowrootmode", "open");
       const container = tpl.content || tpl;
@@ -850,21 +936,21 @@
         else if (typeof container.appendChild === "function") container.appendChild(node);
       };
       try {
-        const css = (orig.shadowRoot.adoptedStyleSheets || []).map(sheetText).join("\n");
+        const css = (shadowRoot.adoptedStyleSheets || []).map(sheetText).join("\n");
         if (css) {
           const st = document.createElement("style");
-          st.textContent = css;
+          st.textContent = escapeStyleText(css);
           appendNode(st);
         }
       } catch {
         // 读不了就算了
       }
-      const shadowNodes = orig.shadowRoot.childNodes
-        ? Array.from(orig.shadowRoot.childNodes)
-        : Array.from(orig.shadowRoot.children || []);
+      const shadowNodes = shadowRoot.childNodes
+        ? Array.from(shadowRoot.childNodes)
+        : Array.from(shadowRoot.children || []);
       for (const node of shadowNodes) {
         if (node.nodeType === Node.ELEMENT_NODE) {
-          if (DROP_TAGS.has(node.tagName)) continue;
+          if (shouldDrop(node)) continue;
           const prepared = prepare(node, node.cloneNode(true), session);
           appendNode(prepared);
         } else if (typeof node.cloneNode === "function") {
@@ -894,7 +980,7 @@
   function serialize(el, session, { forSnapshot = false } = {}) {
     const copy = prepare(el, el.cloneNode(true), session);
     if (el === session.target) markTarget(copy, session, { forSnapshot });
-    return copy.outerHTML;
+    return dom.outerHTML(copy);
   }
 
   /// 目标元素按原宽度定死（祖先链上的兄弟换成了占位，外层的 grid、表格列宽会变）。
@@ -922,7 +1008,7 @@
   /// 这样才带得上。外链样式表写成 <link>（绝对地址）。
   function stylesHTML() {
     const parts = [];
-    const esc = (css) => css.replace(/<\/style/gi, "<\\/style");
+    const esc = escapeStyleText;
     for (const sheet of Array.from(document.styleSheets)) {
       const owner = sheet.ownerNode;
       if (!owner || sheet.disabled) continue;
@@ -952,11 +1038,9 @@
   /// 只要 `el` 自己的开闭标签（带属性），中间换成 `inner`。
   function shallowHTML(el, inner) {
     const copy = el.cloneNode(false);
-    for (const attr of Array.from(copy.attributes)) {
-      if (attr.name.toLowerCase().startsWith("on")) copy.removeAttribute(attr.name);
-    }
-    const html = copy.outerHTML;
-    const close = `</${copy.tagName.toLowerCase()}>`;
+    stripUnsafeAttrs(copy);
+    const html = dom.outerHTML(copy);
+    const close = `</${dom.tagName(copy).toLowerCase()}>`;
     return html.endsWith(close) ? html.slice(0, -close.length) + inner + close : html + inner;
   }
 
@@ -965,7 +1049,9 @@
   function snapshotHTML(session) {
     const target = session.target;
     const chain = [];
-    for (let n = target.parentElement; n && n !== document.documentElement; n = n.parentElement) chain.unshift(n);
+    for (let n = dom.parentElement(target); n && n !== document.documentElement && chain.length < 4096; n = dom.parentElement(n)) {
+      chain.unshift(n);
+    }
     let inner = serialize(target, session, { forSnapshot: true });
     for (let i = chain.length - 1; i >= 0; i--) {
       const node = chain[i];
@@ -973,19 +1059,20 @@
       let before = "";
       let after = "";
       let seen = false;
-      for (const sib of Array.from(node.children)) {
+      for (const sib of Array.from(dom.children(node) || [])) {
         if (sib === child) {
           seen = true;
           continue;
         }
-        if (DROP_TAGS.has(sib.tagName) || sib.tagName === "STYLE" || sib.tagName === "LINK") continue;
-        const stub = sib.cloneNode(false);
-        for (const attr of Array.from(stub.attributes)) if (attr.name.toLowerCase().startsWith("on")) stub.removeAttribute(attr.name);
+        const sibTag = dom.tagName(sib);
+        if (shouldDrop(sib) || sibTag === "STYLE" || sibTag === "LINK") continue;
+        const stub = inertShallowClone(sib);
         stub.style.setProperty("display", "none", "important");
-        if (seen) after += stub.outerHTML;
-        else before += stub.outerHTML;
+        if (seen) after += dom.outerHTML(stub);
+        else before += dom.outerHTML(stub);
       }
-      const wrapped = node.cloneNode(false);
+      // <object> 的子元素是后备内容，目标可能就在里面：外壳换成 <div>，不让卡片加载插件或外部文档。
+      const wrapped = EMBED_TAGS.has(dom.tagName(node)) ? inertShallowClone(node) : node.cloneNode(false);
       if (node !== document.body) {
         wrapped.style.setProperty("width", node.getBoundingClientRect().width + "px", "important");
         wrapped.style.setProperty("max-width", "none", "important");

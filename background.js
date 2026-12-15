@@ -1,5 +1,5 @@
 const NATIVE_HOST = "com.peekpin.bridge";
-const EXTENSION_VERSION = "0.1.2";
+const EXTENSION_VERSION = "0.1.3";
 const WEBSITE_URL = "https://peekpin.com";
 const POPUP_PATH = "popup/popup.html";
 // 后台例行重连的最短间隔：主应用没在运行时，宿主会马上退出，不能每次切窗口都试。
@@ -13,6 +13,16 @@ const AWAITING_INSTALL_TTL_MS = 10 * 60 * 1000;
 const FOCUS_WAIT_MS = 800;
 // 额外采集 Cookie 的相关接口域名数上限。
 const MAX_RELATED_ORIGINS = 12;
+// 重新同步登录时从页面读 Web Storage 的总大小上限（和 picker.js 钉住时一致）。
+const MAX_STORAGE_BYTES = 256 * 1024;
+// 用户亲手钉过的网站（origin → 最近一次钉住的时间）。主应用要求重新同步登录时只认这些网站，
+// 其余一律拒绝：拿到本机通信桥的进程不能借扩展读走任意网站的登录态。存在 local 里，浏览器重启后旧卡片还能同步。
+const SESSION_ORIGINS_KEY = "sessionOrigins";
+const MAX_SESSION_ORIGINS = 500;
+// 钉住时登记过的源标签页：主应用只能对这些标签页做拆窗、核对源页面。
+const PIN_SOURCE_TABS_KEY = "pinSourceTabs";
+const MAX_PIN_SOURCE_TABS = 200;
+const MIRROR_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
 // 在 hello 里告诉主应用本扩展支持哪些能力（和 PinBridge 的 BridgeCapability 一致）；主应用只对声明过的能力发新指令。
 const CAPABILITIES = ["detachTab.confirm", "detachTab.verifySource", "detachTab.recheckSource", "collectSession.sourceTab"];
 
@@ -375,7 +385,9 @@ async function handleNativeMessage(message) {
       break;
     case "confirmDetachSource":
       if (typeof message.tabID === "number" && typeof message.requestID === "string") {
-        const inspection = await inspectDetachSource(message).catch(() => ({ reason: "sourceUnverified" }));
+        const inspection = (await isPinSourceTab(message.tabID))
+          ? await inspectDetachSource(message).catch(() => ({ reason: "sourceUnverified" }))
+          : { reason: "sourceUnverified" };
         await postToNative({ type: "detachSourceResult", requestID: message.requestID, ok: !inspection.reason });
       }
       break;
@@ -398,7 +410,7 @@ async function handleNativeMessage(message) {
     case "collectSession":
       if (typeof message.requestID === "string" && isWebURL(message.url)) {
         const sourceTabID = typeof message.sourceTabID === "number" ? message.sourceTabID : null;
-        const session = await collectSessionFor(message.url, sourceTabID);
+        const session = (await isSessionOriginAuthorized(message.url)) ? await collectSessionFor(message.url, sourceTabID) : null;
         void postToNative({ type: "sessionSnapshot", requestID: message.requestID, session });
       }
       break;
@@ -412,7 +424,7 @@ async function handleNativeMessage(message) {
 async function collectSessionFor(url, sourceTabID) {
   try {
     const cookies = await collectCookies(cookieSourceURLs(url, url, []));
-    const origin = new URL(url).origin;
+    const origin = originOf(url);
     const sourceTab = await sameOriginTab(sourceTabID, origin);
     const storageTab = sourceTab || (await anySameOriginTab(origin));
     const storage = storageTab ? await readWebStorage(storageTab.id, origin) : null;
@@ -428,15 +440,58 @@ async function collectSessionFor(url, sourceTabID) {
 }
 
 function originOf(url) {
-  try { return new URL(url).origin; } catch { return null; }
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.origin : null;
+  } catch {
+    return null;
+  }
 }
 
-/// 编号为 `tabID` 的标签页，还停在 `origin` 上时才返回。
+/// 用户钉住了 `url` 所在的网站：记下来，之后主应用要求重新同步这个网站的登录时才放行。
+async function authorizeSessionOrigin(url) {
+  const origin = originOf(url);
+  if (!origin) return;
+  const { [SESSION_ORIGINS_KEY]: stored } = await chrome.storage.local.get(SESSION_ORIGINS_KEY);
+  const origins = stored && typeof stored === "object" ? { ...stored } : {};
+  origins[origin] = Date.now();
+  const entries = Object.entries(origins).sort((a, b) => b[1] - a[1]).slice(0, MAX_SESSION_ORIGINS);
+  await chrome.storage.local.set({ [SESSION_ORIGINS_KEY]: Object.fromEntries(entries) });
+}
+
+async function isSessionOriginAuthorized(url) {
+  const origin = originOf(url);
+  if (!origin) return false;
+  const { [SESSION_ORIGINS_KEY]: stored } = await chrome.storage.local.get(SESSION_ORIGINS_KEY);
+  return Boolean(stored && typeof stored === "object" && Object.prototype.hasOwnProperty.call(stored, origin));
+}
+
+async function rememberPinSourceTab(tabID) {
+  if (typeof tabID !== "number") return;
+  const { [PIN_SOURCE_TABS_KEY]: stored } = await chrome.storage.session.get(PIN_SOURCE_TABS_KEY);
+  const tabs = Array.isArray(stored) ? stored.filter((id) => id !== tabID) : [];
+  tabs.push(tabID);
+  await chrome.storage.session.set({ [PIN_SOURCE_TABS_KEY]: tabs.slice(-MAX_PIN_SOURCE_TABS) });
+}
+
+async function forgetPinSourceTab(tabID) {
+  const { [PIN_SOURCE_TABS_KEY]: stored } = await chrome.storage.session.get(PIN_SOURCE_TABS_KEY);
+  if (Array.isArray(stored) && stored.includes(tabID)) {
+    await chrome.storage.session.set({ [PIN_SOURCE_TABS_KEY]: stored.filter((id) => id !== tabID) });
+  }
+}
+
+async function isPinSourceTab(tabID) {
+  const { [PIN_SOURCE_TABS_KEY]: stored } = await chrome.storage.session.get(PIN_SOURCE_TABS_KEY);
+  return Array.isArray(stored) && stored.includes(tabID);
+}
+
+/// 编号为 `tabID` 的标签页，还停在 `origin` 上时才返回。无痕标签页不算：它的登录态不能同步进普通卡片。
 async function sameOriginTab(tabID, origin) {
   if (typeof tabID !== "number") return null;
   try {
     const tab = await chrome.tabs.get(tabID);
-    return originOf(tab.url) === origin ? tab : null;
+    return !tab.incognito && originOf(tab.url) === origin ? tab : null;
   } catch {
     return null;
   }
@@ -444,18 +499,50 @@ async function sameOriginTab(tabID, origin) {
 
 async function anySameOriginTab(origin) {
   const tabs = await chrome.tabs.query({ windowType: "normal" });
-  return tabs.find((t) => typeof t.id === "number" && originOf(t.url) === origin) || null;
+  return tabs.find((t) => typeof t.id === "number" && !t.incognito && originOf(t.url) === origin) || null;
 }
 
 /// 在页面里读 Web Storage。页面此刻不在 `expectedOrigin` 上就不读：tabs.get 查到的地址和真正注入时的页面之间，标签页可能刚跳到别的网站。
+/// 两种存储合计最多 `maxBytes`，超出的条目不带。
 async function readWebStorage(tabId, expectedOrigin) {
   try {
     const [result] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (origin) => location.origin === origin
-        ? { localStorage: { ...localStorage }, sessionStorage: { ...sessionStorage } }
-        : null,
-      args: [expectedOrigin]
+      target: { tabId, frameIds: [0] },
+      func: (origin, maxBytes) => {
+        if (location.origin !== origin) return null;
+        // 在页面里执行，只能自带：按 UTF-8 字节数计（同 utf8Length）。
+        const utf8Length = (text) => {
+          let bytes = 0;
+          for (let i = 0; i < text.length; i += 1) {
+            const code = text.charCodeAt(i);
+            if (code < 0x80) bytes += 1;
+            else if (code < 0x800) bytes += 2;
+            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i += 1; }
+            else bytes += 3;
+          }
+          return bytes;
+        };
+        let total = 0;
+        const snapshot = (storage) => {
+          const out = {};
+          try {
+            for (let i = 0; i < storage.length; i += 1) {
+              const key = storage.key(i);
+              const value = key == null ? null : storage.getItem(key);
+              if (value == null) continue;
+              const size = utf8Length(key) + utf8Length(value);
+              if (total + size > maxBytes) continue;
+              out[key] = value;
+              total += size;
+            }
+          } catch {
+            // 受限页面不让读存储
+          }
+          return out;
+        };
+        return { localStorage: snapshot(localStorage), sessionStorage: snapshot(sessionStorage) };
+      },
+      args: [expectedOrigin, MAX_STORAGE_BYTES]
     });
     return result?.result || null;
   } catch (err) {
@@ -820,6 +907,7 @@ async function cancelCurrentPick() {
 /// 镜像会话在哪个标签页里。存在 session 存储里：Service Worker 被回收重启后还能找到。
 /// 每个会话单独一个键：几个镜像同时登记时不会互相覆盖（读整张表改了再写回会丢掉别人刚写的）。
 const MIRROR_KEY_PREFIX = "mirrorTab:";
+let mirrorEventQueue = Promise.resolve();
 const mirrorKey = (mirrorID) => MIRROR_KEY_PREFIX + mirrorID;
 
 async function mirrorTab(mirrorID) {
@@ -872,9 +960,14 @@ async function forwardMirrorCommand(mirrorID, type, extra = {}) {
 async function inspectDetachSource({ type, tabID, sourceDocumentID, sourcePageURL, mirrorID, selector }) {
   const [top] = await chrome.scripting.executeScript({
     target: { tabId: tabID, frameIds: [0] },
-    args: [selector || null],
+    args: [typeof selector === "string" ? selector : null],
     func: (selector) => {
-      const rect = selector && document.querySelector(selector)?.getBoundingClientRect();
+      let rect = null;
+      try {
+        rect = selector ? document.querySelector(selector)?.getBoundingClientRect() : null;
+      } catch {
+        // 选择器在这个页面上不合法
+      }
       const anchorViewportRect = rect?.width && rect?.height
         ? { left: rect.left / innerWidth, top: rect.top / innerHeight, width: rect.width / innerWidth, height: rect.height / innerHeight }
         : null;
@@ -896,6 +989,8 @@ async function detachTabToWindow(message) {
   const { tabID, requestID } = message;
   const reply = (fields) => postToNative({ type: "detachResult", requestID, tabID, ...fields });
   try {
+    // 只拆用户钉过元素的那个标签页：先核对归属，再往页面里注入脚本。
+    if (!(await isPinSourceTab(tabID))) return await reply({ ok: false, reason: "sourceUnverified" });
     const before = await inspectDetachSource(message);
     if (before.reason) return await reply({ ok: false, reason: before.reason });
     const created = await chrome.windows.create({ tabId: tabID, focused: false });
@@ -912,26 +1007,57 @@ async function detachTabToWindow(message) {
   }
 }
 
-/// 粗略的「同一站点」：比较主机名最后两段（`co.uk` 这类两级后缀比最后三段）。
+// 国家顶级域下常见的二级公共后缀（example.co.uk、example.com.cn 的站点是最后三段）。
+const CC_SECOND_LEVEL = new Set([
+  "co", "com", "net", "org", "gov", "edu", "ac", "ne", "or", "go", "gob", "gouv", "mil", "nic",
+  "me", "ltd", "plc", "sch", "nhs", "police", "nom", "info", "biz", "name", "int", "res", "web", "per", "firm", "gen"
+]);
+// 多租户托管平台的公共后缀：每个子域是不同的人（alice.github.io 和 bob.github.io 不是同一个站点）。
+// 不是完整的公共后缀表，只列常见的；列不全时按普通域名算，最多多带同一平台下别的子域的 Cookie。
+const MULTI_TENANT_SUFFIXES = [
+  "github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io", "github.dev", "app.github.dev",
+  "vercel.app", "now.sh", "netlify.app", "netlify.com", "pages.dev", "workers.dev", "trycloudflare.com",
+  "herokuapp.com", "herokussl.com", "appspot.com", "web.app", "firebaseapp.com", "cloudfunctions.net", "run.app",
+  "azurewebsites.net", "azurestaticapps.net", "cloudapp.net", "cloudapp.azure.com", "blob.core.windows.net",
+  "amazonaws.com", "s3.amazonaws.com", "elasticbeanstalk.com", "cloudfront.net", "awsapprunner.com", "amplifyapp.com",
+  "onrender.com", "fly.dev", "railway.app", "up.railway.app", "deno.dev", "glitch.me", "repl.co", "replit.app", "replit.dev",
+  "surge.sh", "ngrok.io", "ngrok-free.app", "ngrok.app", "loca.lt", "codesandbox.io", "csb.app", "stackblitz.io",
+  "webcontainer.io", "gitpod.io", "blogspot.com", "wordpress.com", "wpcomstaging.com", "tumblr.com", "myshopify.com",
+  "notion.site", "webflow.io", "framer.app", "framer.website", "carrd.co", "neocities.org", "readthedocs.io",
+  "translate.goog", "duckdns.org", "dyndns.org", "no-ip.org", "qcloudapp.com", "myqcloud.com", "aliyuncs.com"
+];
+
+/// 粗略的「同一站点」：比较主机名最后两段（`co.uk` 这类两级后缀、多租户平台后缀多留一段）。
 function siteOf(hostname) {
-  const host = hostname.toLowerCase();
+  const host = hostname.toLowerCase().replace(/\.$/, "");
   // IP 地址没有「站点」，只认完全相同的地址（否则 10.0.1.5 和 192.168.1.5 都会变成 "1.5"）。
   if (host.includes(":") || /^\d+(\.\d+){3}$/.test(host)) return host;
   const labels = host.split(".").filter(Boolean);
-  if (labels.length <= 2) return labels.join(".");
-  const secondLevel = labels[labels.length - 2];
-  const tld = labels[labels.length - 1];
-  const keep = tld.length === 2 && ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"].includes(secondLevel) ? 3 : 2;
-  return labels.slice(-keep).join(".");
+  let suffixLabels = 1;
+  for (const suffix of MULTI_TENANT_SUFFIXES) {
+    if (host === suffix || host.endsWith("." + suffix)) suffixLabels = Math.max(suffixLabels, suffix.split(".").length);
+  }
+  if (suffixLabels === 1 && labels.length >= 3) {
+    const secondLevel = labels[labels.length - 2];
+    const tld = labels[labels.length - 1];
+    if (tld.length === 2 && CC_SECOND_LEVEL.has(secondLevel)) suffixLabels = 2;
+  }
+  // 主机名本身就是公共后缀（例如 github.io）：只认它自己。
+  if (labels.length <= suffixLabels) return host;
+  return labels.slice(-(suffixLabels + 1)).join(".");
 }
 
 /// 要带去卡片的 Cookie 来源：标签页真实地址、选区给的地址，以及页面调用过的同站点接口域名（例如 api.example.com）。
+/// 额外的地址必须和标签页协议相同：http 页面不能借 https 子域带走 Secure Cookie。
 function cookieSourceURLs(tabURL, payloadURL, relatedOrigins) {
   const urls = [];
   let site = null;
+  let protocol = null;
   try {
     const tab = new URL(tabURL);
+    if (tab.protocol !== "https:" && tab.protocol !== "http:") return urls;
     site = siteOf(tab.hostname);
+    protocol = tab.protocol;
     urls.push(tab.href);
   } catch {
     return urls;
@@ -939,7 +1065,7 @@ function cookieSourceURLs(tabURL, payloadURL, relatedOrigins) {
   const sameSite = (value) => {
     try {
       const u = new URL(value);
-      return (u.protocol === "https:" || u.protocol === "http:") && siteOf(u.hostname) === site;
+      return u.protocol === protocol && siteOf(u.hostname) === site;
     } catch {
       return false;
     }
@@ -949,6 +1075,33 @@ function cookieSourceURLs(tabURL, payloadURL, relatedOrigins) {
     if (sameSite(origin)) urls.push(origin + "/");
   }
   return Array.from(new Set(urls));
+}
+
+// 按 UTF-8 字节数算（发给本机应用的消息是 UTF-8），中文和 emoji 一个字符占 3–4 字节。
+function utf8Length(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i += 1; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+/// 页面交来的 Web Storage 快照：只留字符串键值，合计不超过 `MAX_STORAGE_BYTES` 字节。
+function plainStringMap(value) {
+  const out = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  let total = 0;
+  for (const [key, val] of Object.entries(value)) {
+    if (typeof val !== "string") continue;
+    total += utf8Length(key) + utf8Length(val);
+    if (total > MAX_STORAGE_BYTES) break;
+    out[key] = val;
+  }
+  return out;
 }
 
 async function collectCookies(urls, storeId) {
@@ -1024,6 +1177,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (await endPickIf((pick) => pick.tabID === tabId)) void postIfConnected({ type: "pickCancelled" });
   }));
   quiet(detachMirrorsInTab(tabId, "tabClosed"));
+  quiet(forgetPinSourceTab(tabId));
 });
 
 // 整页刷新、跳到别的网址时内容脚本跟着页面销毁，来不及自己说一声；单页应用的站内跳转不触发 loading，由内容脚本自己处理。
@@ -1149,12 +1303,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "PIN_COMMIT_TARGET") {
     runResponder(async () => {
-      const profileID = await ensureProfileID();
       const tabID = sender.tab.id ?? null;
       const tabURL = sender.tab.url;
+      const pickID = typeof message.pickID === "string" ? message.pickID : null;
+      // 只收这次选区里、顶层页面发来的提交，而且钉住的地址必须和标签页同源：
+      // 页面里能伪造选区、能塞外站链接，但改不了标签页地址和发消息的框架。
+      const pick = await currentPick();
+      const payloadIn = message.payload && typeof message.payload === "object" ? message.payload : null;
+      const valid = typeof tabID === "number"
+        && sender.frameId === 0
+        && pick && pick.tabID === tabID && pickID !== null && pick.pickID === pickID
+        && payloadIn && isWebURL(payloadIn.url) && isWebURL(tabURL)
+        && originOf(payloadIn.url) === originOf(tabURL);
+      if (!valid) {
+        sendResponse({ ok: false, reason: "invalidTarget" });
+        return;
+      }
+      const profileID = await ensureProfileID();
+      // 无痕窗口里的登录不带进卡片（卡片的登录容器是持久的），也不把这个网站记成可重新同步登录。
+      const incognito = Boolean(sender.tab.incognito);
       // Cookie 按标签页的真实地址取，不信任页面里算出来的地址；只额外带上同站点的地址。
-      const urls = cookieSourceURLs(tabURL, message.payload?.url, message.relatedOrigins);
-      const cookies = await collectCookies(urls, sender.tab.cookieStoreId);
+      const urls = cookieSourceURLs(tabURL, payloadIn.url, message.relatedOrigins);
+      const cookies = incognito ? [] : await collectCookies(urls, sender.tab.cookieStoreId);
       let initialZoom = 1.0;
       if (typeof tabID === "number") {
         try {
@@ -1163,8 +1333,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           initialZoom = 1.0;
         }
       }
+      const mirrorID = typeof payloadIn.mirrorID === "string" && MIRROR_ID_PATTERN.test(payloadIn.mirrorID) ? payloadIn.mirrorID : null;
+      // 只抄主应用认识的字段，页面塞进来的别的东西不转发。
       const payload = {
-        ...message.payload,
+        url: payloadIn.url,
+        title: typeof payloadIn.title === "string" ? payloadIn.title.slice(0, 1000) : "",
+        screenOrigin: payloadIn.screenOrigin,
+        target: payloadIn.target,
+        preferCaptureFallback: Boolean(payloadIn.preferCaptureFallback),
+        freezeOnPin: Boolean(payloadIn.freezeOnPin),
+        mirrorID,
         profileID,
         sourceTabID: tabID,
         sourceDocumentID: sender.documentId,
@@ -1172,10 +1350,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         initialZoom,
         session: {
           cookies,
-          localStorage: message.localStorage || {},
-          sessionStorage: message.sessionStorage || {}
+          localStorage: incognito ? {} : plainStringMap(message.localStorage),
+          sessionStorage: incognito ? {} : plainStringMap(message.sessionStorage)
         }
       };
+      // 镜像会话归属这个标签页：之后只有这个标签页能上报它的镜像事件。先登记再发，主应用要镜像时找得到。
+      if (mirrorID) await rememberMirrorTab(mirrorID, tabID);
+      await rememberPinSourceTab(tabID);
+      if (!incognito) await authorizeSessionOrigin(tabURL);
       const posted = await postToNativeDetailed({ type: "pinWebTarget", payload }, { launchApp: true });
       let ok = posted.ok;
       let reason = posted.reason || "offline";
@@ -1188,6 +1370,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         reason = hostState === "connected" ? reason : hostState;
       }
       if (!ok) {
+        if (mirrorID) await forgetMirrorTabs([mirrorID]);
         await withPickState(() => endPickIf((pick) => pick.tabID === tabID));
         if (typeof tabID === "number") {
           await showInPageNotice(tabID, reason);
@@ -1201,9 +1384,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "PIN_MIRROR_EVENT") {
     const event = message.event;
     if (event && typeof event.mirrorID === "string" && typeof sender.tab.id === "number") {
-      if (event.kind === "detached") quiet(forgetMirrorTabs([event.mirrorID]));
-      else quiet(rememberMirrorTab(event.mirrorID, sender.tab.id));
-      void postIfConnected({ type: "mirrorEvent", mirror: event });
+      // 镜像会话在钉住时绑定到源标签页；别的标签页冒用这个编号发来的快照、补丁一律丢掉。
+      // 核对归属要读存储，排队逐条处理，快照和补丁按收到的顺序转给主应用。
+      const tabID = sender.tab.id;
+      const run = mirrorEventQueue.then(async () => {
+        if (await mirrorTab(event.mirrorID) !== tabID) return;
+        if (event.kind === "detached") await forgetMirrorTabs([event.mirrorID]);
+        void postIfConnected({ type: "mirrorEvent", mirror: event });
+      });
+      mirrorEventQueue = run.catch(() => {});
     }
     return;
   }

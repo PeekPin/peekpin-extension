@@ -5,6 +5,37 @@
   const MIN_ELEMENT_SIDE = 12;
   const MIN_DRAG_SIDE = 10;
   const MAX_STORAGE_BYTES = 256 * 1024;
+  // X/Twitter 帖子详情页的路径：/用户名/status/数字。
+  const FEED_STATUS_PATH = /^\/(?:[A-Za-z0-9_]{1,50}|i\/web)\/status\/\d{1,25}(?=\/|$)/;
+
+  // 网页能用同名表单控件盖掉元素属性（<form><input name="parentElement">），往上找祖先时走原生 getter，
+  // 否则会在表单和控件之间来回绕、卡死标签页。
+  function nativeGetter(ctorName, name) {
+    try {
+      const ctor = globalThis[ctorName];
+      return typeof ctor === "function" ? Object.getOwnPropertyDescriptor(ctor.prototype, name)?.get || null : null;
+    } catch {
+      return null;
+    }
+  }
+  const nativeParentElement = nativeGetter("Node", "parentElement");
+  const nativeChildren = nativeGetter("Element", "children");
+
+  function parentOf(el) {
+    if (!el) return null;
+    if (nativeParentElement) {
+      try { return nativeParentElement.call(el); } catch { return null; }
+    }
+    return el.parentElement ?? null;
+  }
+
+  function childrenOf(el) {
+    if (!el) return [];
+    if (nativeChildren) {
+      try { return nativeChildren.call(el) || []; } catch { return []; }
+    }
+    return el.children || [];
+  }
 
   const state = {
     active: false,
@@ -65,9 +96,9 @@
         seg += "." + stableClasses.map(CSS.escape).join(".");
       }
     }
-    const parent = el.parentElement;
+    const parent = parentOf(el);
     if (parent) {
-      const sameTag = Array.from(parent.children).filter((c) => c.tagName === el.tagName);
+      const sameTag = Array.from(childrenOf(parent)).filter((c) => c.tagName === el.tagName);
       if (sameTag.length > 1) {
         seg += `:nth-of-type(${sameTag.indexOf(el) + 1})`;
       }
@@ -89,7 +120,7 @@
     };
 
     const parts = [];
-    for (let cur = target; cur && cur !== boundary; cur = cur.parentElement) {
+    for (let cur = target; cur && cur !== boundary; cur = parentOf(cur)) {
       parts.unshift(segmentForElement(cur));
       const candidate = parts.join(" > ");
       const anchored = hasStableId(cur) || ["MAIN", "ARTICLE", "SECTION", "NAV", "HEADER", "ASIDE", "BODY"].includes(cur.tagName);
@@ -111,9 +142,19 @@
     const timeLink = article.querySelector('a[href*="/status/"] time')?.closest("a")
       || article.querySelector('a[href*="/status/"]');
     const href = timeLink?.getAttribute("href");
-    if (!href || !/\/status\/\d+/.test(href)) return null;
+    if (!href) return null;
+    // 帖子里可能贴着外站的 …/status/123 链接：只认本站 https 的帖子路径，其余一律退回当前页地址。
+    let parsed;
+    try {
+      parsed = new URL(href, location.origin);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "https:" || parsed.origin !== location.origin) return null;
+    const statusPath = FEED_STATUS_PATH.exec(parsed.pathname)?.[0];
+    if (!statusPath) return null;
 
-    const cleanHref = href.split("?")[0];
+    const cleanHref = statusPath;
     const canonicalURL = new URL(cleanHref, location.origin).href;
     // 卡片打开的是帖子详情页：登录后那里的同一条帖子没有时间戳链接，只有 /photo/1、/analytics 这类子链接。
     const articleSelector = `article:has(a[href=${JSON.stringify(cleanHref)}], a[href^=${JSON.stringify(`${cleanHref}/`)}])`;
@@ -496,8 +537,8 @@
     if (analyzeMultiColumn(el, visRect)) return "multiColumn";
 
     let cur = el;
-    for (let up = 0; up < 3 && cur && cur.parentElement && cur.parentElement !== document.documentElement; up += 1) {
-      const parent = cur.parentElement;
+    for (let up = 0; up < 3 && cur && parentOf(cur) && parentOf(cur) !== document.documentElement; up += 1) {
+      const parent = parentOf(cur);
       const parentVis = visibleRectOf(parent);
       if (!nearlySameRect(parentVis, visRect)) {
         const analysis = analyzeMultiColumn(parent, parentVis);
@@ -521,8 +562,9 @@
 
     for (const start of stack) {
       if (!start || start === state.host || state.host?.contains(start)) continue;
-      for (let el = start; el && el !== document.documentElement; el = el.parentElement) {
-        if (seen.has(el)) continue;
+      for (let el = start; el && el !== document.documentElement; el = parentOf(el)) {
+        // 已经走过的祖先再往上也都走过了：直接换下一个起点（顺带挡住被改坏的祖先链绕圈）。
+        if (seen.has(el)) break;
         seen.add(el);
         const vis = visibleRectOf(el);
         if (vis.width < MIN_ELEMENT_SIDE || vis.height < MIN_ELEMENT_SIDE) continue;
@@ -636,6 +678,19 @@
     return base;
   }
 
+  // 按 UTF-8 字节数算（发给本机应用的消息是 UTF-8），中文和 emoji 一个字符占 3–4 字节。
+  function utf8Length(text) {
+    let bytes = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i += 1; }
+      else bytes += 3;
+    }
+    return bytes;
+  }
+
   function snapshotStorage(storage) {
     const out = {};
     let totalBytes = 0;
@@ -645,7 +700,7 @@
         if (key == null) continue;
         const val = storage.getItem(key);
         if (val == null) continue;
-        const size = key.length + val.length;
+        const size = utf8Length(key) + utf8Length(val);
         if (totalBytes + size > MAX_STORAGE_BYTES) continue;
         out[key] = val;
         totalBytes += size;
@@ -927,6 +982,7 @@
       res = await chrome.runtime.sendMessage({
         type: "PIN_COMMIT_TARGET",
         tabID: state.tabID,
+        pickID: state.pickID,
         payload,
         localStorage: snapshotStorage(window.localStorage),
         sessionStorage: snapshotStorage(window.sessionStorage),
@@ -953,8 +1009,9 @@
     return path.includes(state.hudEl);
   }
 
+  // 只认用户真实的鼠标键盘操作：网页能派发合成事件，借此替用户「选中」并提交它挑的元素。
   function onMouseMove(e) {
-    if (!state.active) return;
+    if (!state.active || !e.isTrusted) return;
     if (state.dragStart) {
       const dx = e.clientX - state.dragStart.x;
       const dy = e.clientY - state.dragStart.y;
@@ -973,7 +1030,7 @@
   }
 
   function onMouseDown(e) {
-    if (!state.active || e.button !== 0) return;
+    if (!state.active || !e.isTrusted || e.button !== 0) return;
     if (isHudInteraction(e)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -982,7 +1039,7 @@
   }
 
   function onMouseUp(e) {
-    if (!state.active || e.button !== 0) return;
+    if (!state.active || !e.isTrusted || e.button !== 0) return;
     if (isHudInteraction(e)) return;
     if (!state.dragStart) return;
     e.preventDefault();
@@ -1033,7 +1090,7 @@
   }
 
   function onWheel(e) {
-    if (!state.active) return;
+    if (!state.active || !e.isTrusted) return;
     e.preventDefault();
     e.stopPropagation();
     if (Math.abs(e.deltaY) < 2) return;
@@ -1041,7 +1098,7 @@
   }
 
   function onKeyDown(e) {
-    if (!state.active) return;
+    if (!state.active || !e.isTrusted) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

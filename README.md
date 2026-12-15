@@ -6,7 +6,7 @@ Select any element on any web page and pin it as a live, interactive desktop car
 
 ## Why Open Source?
 
-To pin authenticated web pages seamlessly into PeekPin desktop cards, this extension requests powerful browser permissions (`cookies`, `<all_urls>`, `scripting`, `tabs`, `nativeMessaging`).
+To pin authenticated web pages seamlessly into PeekPin desktop cards, this extension requests powerful browser permissions (`cookies`, host access to `http://*/*` and `https://*/*`, `scripting`, `tabs`, `nativeMessaging`).
 
 Because trust should be verifiable rather than assumed, the entire extension lives here as **plain, dependency-free JavaScript** — no bundler, no minification, so the code you read is the code that runs.
 
@@ -19,7 +19,7 @@ You can verify the extension's security posture directly from the source files:
 1. **Zero external network requests**: Search the repository for `fetch(`, `XMLHttpRequest`, `WebSocket`, or `sendBeacon` — there are none.
 2. **Zero remote code / `eval`**: All scripts injected via `chrome.scripting` are local files inside `content/`.
 3. **Local-only IPC**: The only outbound channel is Chrome Native Messaging to the local host `com.peekpin.bridge` (see `background.js`).
-4. **Scoped session reading**: Cookies and Web Storage are only read for the specific origin when you explicitly pin an element or trigger session resync from PeekPin.
+4. **Scoped session reading**: Cookies and Web Storage are only read for the specific origin when you explicitly pin an element or trigger session resync from PeekPin. Resync requests from the desktop app are refused for any site you have never pinned in this browser profile, so a process that reaches the local bridge cannot use the extension to read other sites' sign-ins. Pages pinned from an incognito window never carry their sign-in into the card.
 
 See [PRIVACY.md](./PRIVACY.md) for the full breakdown of every permission.
 
