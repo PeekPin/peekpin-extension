@@ -10,7 +10,7 @@ To pin authenticated web pages seamlessly into PeekPin desktop cards, this exten
 
 Because trust should be verifiable rather than assumed, the entire extension lives here as **plain, dependency-free JavaScript** — no bundler, no minification, so the code you read is the code that runs.
 
-> **Status: in development.** The extension has not been published to the Chrome Web Store yet. For now, load it unpacked (see below).
+> **Status: submitted to the Chrome Web Store for review** (item ID `nopmmmjkkhkeebpihcfldiejmkcbocnb`). Until the listing is live, you can also load it unpacked (see below).
 
 ## Quick Security Audit (5 Minutes)
 

@@ -1,6 +1,6 @@
 # Privacy Policy — PeekPin Chrome Extension
 
-_Last updated: 2026-12-11_
+_Last updated: 2026-12-15_
 
 The PeekPin Chrome extension is designed to work **100% locally** on your Mac together with the PeekPin desktop application.
 
@@ -36,6 +36,15 @@ When you actively select a web page element to pin (or explicitly click **Resync
 | `<all_urls>` | Allow pinning elements and mirroring updates on any website you visit. |
 | `storage` | Persist a random local `profileID` and keep MV3 service-worker session state across restarts. |
 | `alarms` | Periodically reconnect to the local PeekPin desktop app if it restarts. |
+
+## Chrome Web Store Limited Use
+
+This extension handles user data in compliance with the Chrome Web Store User Data Policy and its Limited Use requirements:
+
+- **Single purpose only**: data is used exclusively to display and keep the web element you explicitly chose to pin in sync inside the local PeekPin app, and for no unrelated purpose.
+- **No advertising or profiling**: user data is never used or transferred for personalized or re-targeted advertising, retargeting, interest-based profiling, or any other advertising purpose.
+- **No sale or transfer**: no data is transmitted to any server, and user data is never sold, rented, or transferred to third parties. All data goes only to the local PeekPin app via local Native Messaging.
+- **No human reading**: no person reads your user data, except when you explicitly consent to share specific data for technical support, or when required by law.
 
 ## Open-Source Verification
 

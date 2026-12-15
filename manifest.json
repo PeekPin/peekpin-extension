@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PeekPin",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "__MSG_extDescription__",
   "default_locale": "en",
   "icons": {
@@ -37,6 +37,7 @@
   "commands": {
     "toggle-pick": {
       "suggested_key": {
+        "default": "Alt+Shift+P",
         "mac": "Alt+Shift+P"
       },
       "description": "__MSG_commandTogglePick__"
