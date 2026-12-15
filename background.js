@@ -75,12 +75,23 @@ function isPersistentHostMissing(state) {
   return state === "missing" || state === "forbidden";
 }
 
-async function ensureProfileID() {
-  const stored = await chrome.storage.local.get("profileID");
-  if (stored.profileID) return stored.profileID;
-  const profileID = crypto.randomUUID();
-  await chrome.storage.local.set({ profileID });
-  return profileID;
+// 首次安装时 onInstalled、hello 和选区提交会同时来要 profileID；
+// 共用同一个进行中的 Promise，否则每路各生成一个 UUID，主应用会以 profile mismatch 拒绝钉网页。
+let profileIDPromise = null;
+
+function ensureProfileID() {
+  if (!profileIDPromise) {
+    profileIDPromise = (async () => {
+      const stored = await chrome.storage.local.get("profileID");
+      if (stored.profileID) return stored.profileID;
+      const profileID = crypto.randomUUID();
+      await chrome.storage.local.set({ profileID });
+      return profileID;
+    })();
+    // 读写存储失败时不缓存失败结果，下次调用重试。
+    profileIDPromise.catch(() => { profileIDPromise = null; });
+  }
+  return profileIDPromise;
 }
 
 /// 建立（或复用）到宿主的连接，返回 { port, state } 以便调用方只操作自己的端口状态。
