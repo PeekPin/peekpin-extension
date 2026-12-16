@@ -35,6 +35,7 @@
       return node[name] ?? null;
     };
   }
+  const readTagName = domReader("Element", "tagName");
   const dom = Object.freeze({
     parentElement: domReader("Node", "parentElement"),
     parentNode: domReader("Node", "parentNode"),
@@ -44,7 +45,7 @@
     outerHTML: domReader("Element", "outerHTML"),
     host: domReader("ShadowRoot", "host"),
     tagName(node) {
-      const tag = domReader("Element", "tagName")(node);
+      const tag = readTagName(node);
       return typeof tag === "string" ? tag.toUpperCase() : "";
     }
   });
@@ -62,8 +63,11 @@
   }
 
   function containsAcrossShadow(ancestor, node) {
-    for (const cur of ancestorsAcrossShadow(node)) {
+    let cur = node;
+    for (let i = 0; cur && i < MAX_ANCESTORS; i += 1) {
       if (cur === ancestor) return true;
+      const parentNode = dom.parentNode(cur);
+      cur = dom.parentElement(cur) || (parentNode && parentNode !== cur ? parentNode : null) || dom.host(cur) || null;
     }
     return false;
   }

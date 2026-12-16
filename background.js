@@ -144,8 +144,9 @@ function acquirePort(launchApp) {
   nativePort = port;
   nativePortState = state;
   port.onMessage.addListener((message) => {
+    const wasConfirmed = state.confirmed;
     state.markConfirmed();
-    if (nativePort === port) quiet(markConnected());
+    if (!wasConfirmed && nativePort === port) quiet(markConnected());
     quiet(handleNativeMessage(message));
   });
   port.onDisconnect.addListener(() => {
@@ -157,7 +158,7 @@ function acquirePort(launchApp) {
     }
   });
   setTimeout(() => {
-    if (nativePort === port) {
+    if (!state.confirmed && nativePort === port) {
       state.markConfirmed();
       quiet(markConnected());
     }

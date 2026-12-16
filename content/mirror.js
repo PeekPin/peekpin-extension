@@ -80,7 +80,8 @@
     if (expectedTag && candidateTag && expectedTag !== candidateTag) return false;
     const expectedTokens = expected.tokens || [];
     if (expectedTokens.length >= FINGERPRINT_MIN_TOKENS) {
-      return retainedRatio(expectedTokens, candidate.text) >= FINGERPRINT_MIN_RETAINED;
+      const currentSet = candidate.tokenSet || new Set(fingerprintTokens(candidate.text));
+      return retainedRatioFromSet(expectedTokens, currentSet) >= FINGERPRINT_MIN_RETAINED;
     }
     const w0 = expected.width;
     const h0 = expected.height;
@@ -93,11 +94,14 @@
       && Math.abs(h1 - h0) / h0 < FINGERPRINT_MAX_SIZE_DIFF_RATIO;
   }
 
-  function retainedRatio(expectedTokens, text) {
-    const current = new Set(fingerprintTokens(text));
+  function retainedRatioFromSet(expectedTokens, currentSet) {
     let retained = 0;
-    for (const token of expectedTokens) if (current.has(token)) retained += 1;
+    for (const token of expectedTokens) if (currentSet.has(token)) retained += 1;
     return retained / expectedTokens.length;
+  }
+
+  function retainedRatio(expectedTokens, text) {
+    return retainedRatioFromSet(expectedTokens, new Set(fingerprintTokens(text)));
   }
 
   function readElementText(el) {
@@ -120,22 +124,31 @@
     const pinned = session.pinnedFingerprint;
     if (!el || !pinned) return true;
     const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const text = readElementText(el);
+    const tokens = fingerprintTokens(text);
+    const tokenSet = new Set(tokens);
     const current = {
-      text: readElementText(el),
+      text,
+      tokenSet,
       tagName: el.tagName,
       width: rect?.width ?? 0,
       height: rect?.height ?? 0
     };
     if (!matchesFingerprint(session.fingerprint, current)) return false;
     if (pinned.tokens.length >= FINGERPRINT_MIN_TOKENS
-      && retainedRatio(pinned.tokens, current.text) < FINGERPRINT_MIN_RETAINED_FROM_PIN) {
+      && retainedRatioFromSet(pinned.tokens, tokenSet) < FINGERPRINT_MIN_RETAINED_FROM_PIN) {
       return false;
     }
     if (!(pinned.width > 0 && pinned.height > 0)) {
       pinned.width = finiteSize(current.width);
       pinned.height = finiteSize(current.height);
     }
-    session.fingerprint = { ...createFingerprint(current.text, current.tagName, null), width: pinned.width, height: pinned.height };
+    session.fingerprint = {
+      tagName: typeof current.tagName === "string" ? current.tagName.toUpperCase() : "",
+      tokens,
+      width: pinned.width,
+      height: pinned.height
+    };
     return true;
   }
 
@@ -1266,9 +1279,34 @@
       if (session.target && !session.target.isConnected) reacquire(session);
     });
     session.watchdog.observe(document.body, { childList: true, subtree: true });
-    // head 里加了样式（按需加载的组件样式、CSS-in-JS 新插的 <style>）；微任务合批避免一次渲染里多条 <style> 变更重复全量序列化。
-    session.headWatch = new MutationObserver(() => {
-      if (session.headStylePending) return;
+    // head 里加了样式（按需加载的组件样式、CSS-in-JS 新插的 <style>）；
+    // 先过滤掉与样式无关的 <title>/<meta>/<script> 变化（如未读数刷新标题），避免每次跳数字都全量序列化所有 CSS 规则。
+    function isStyleRelevantNode(node) {
+      if (!node) return false;
+      const el = node.nodeType === Node.ELEMENT_NODE ? node : dom.parentElement(node);
+      if (!el) return false;
+      const tag = dom.tagName(el);
+      if (tag === "STYLE") return true;
+      if (tag === "LINK") {
+        const rel = typeof el.getAttribute === "function" ? (el.getAttribute("rel") || "").toLowerCase() : "";
+        return !rel || rel.includes("stylesheet");
+      }
+      return false;
+    }
+    function headRecordsAffectStyles(records) {
+      for (const r of records) {
+        if (r.type === "childList") {
+          if (isStyleRelevantNode(r.target)) return true;
+          for (const n of r.addedNodes) if (isStyleRelevantNode(n)) return true;
+          for (const n of r.removedNodes) if (isStyleRelevantNode(n)) return true;
+        } else if (isStyleRelevantNode(r.target)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    session.headWatch = new MutationObserver((records) => {
+      if (session.headStylePending || !headRecordsAffectStyles(records)) return;
       session.headStylePending = true;
       Promise.resolve().then(() => {
         session.headStylePending = false;
@@ -1280,6 +1318,7 @@
 
   function start(mirrorID, target, selector) {
     if (!mirrorID || !target) return;
+    const initialFingerprint = captureFingerprint(target);
     const session = {
       mirrorID,
       selector,
@@ -1296,8 +1335,8 @@
       shadowRoots: new Set(),
       shadowObservers: [],
       // 钉住时的样子（基线）和上次核对通过时的样子，见 matchesElementFingerprint。
-      pinnedFingerprint: captureFingerprint(target),
-      fingerprint: captureFingerprint(target),
+      pinnedFingerprint: initialFingerprint,
+      fingerprint: initialFingerprint ? { ...initialFingerprint, tokens: [...initialFingerprint.tokens] } : null,
       lastFingerprintCheckAt: 0,
       fingerprintTimer: null,
       // 卡片该停在哪：钉住时（首份快照）的滚动位置，之后只随卡片里的滚动更新。重发快照时按它写，不按源页当前位置写。
