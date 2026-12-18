@@ -10,7 +10,9 @@ To pin authenticated web pages seamlessly into PeekPin desktop cards, this exten
 
 Because trust should be verifiable rather than assumed, the entire extension lives here as **plain, dependency-free JavaScript** — no bundler, no minification, so the code you read is the code that runs.
 
-> **Status: submitted to the Chrome Web Store for review** (item ID `nopmmmjkkhkeebpihcfldiejmkcbocnb`). Until the listing is live, you can also load it unpacked (see below).
+## Install
+
+Install from the [Chrome Web Store](https://chromewebstore.google.com/detail/nopmmmjkkhkeebpihcfldiejmkcbocnb), then keep the [PeekPin](https://peekpin.com) macOS app running. To audit or modify the code, load this repository unpacked instead (see [Development](#development)) — it gets the same extension ID as the store build.
 
 ## Quick Security Audit (5 Minutes)
 
