@@ -1,6 +1,6 @@
 # Privacy Policy — PeekPin Chrome Extension
 
-_Last updated: 2026-12-15_
+_Last updated: 2026-12-19_
 
 The PeekPin Chrome extension is designed to work **100% locally** on your Mac together with the PeekPin desktop application.
 
@@ -21,8 +21,9 @@ When you actively select a web page element to pin (or explicitly click **Resync
 
 ## Storage & Retention
 
-- The extension stores only an anonymous, randomly generated local `profileID` (`chrome.storage.local`) and ephemeral active-session state (`chrome.storage.session`) inside your browser profile.
-- It does **not** persist page content, cookies, or tokens in extension storage. It only remembers the list of sites (origins) you have pinned, so that later **Resync Sign-In** requests are accepted for those sites and refused for every other site.
+- Chrome stores a random local `profileID`, the origins you pin for sign-in resync, and connection state for the current session.
+- To reconnect a pinned card after a restart, the extension saves a local description of its target. This can include the page URL, permalink, tab ID, DOM identifiers, selectors, geometry, short text excerpts and selected controls such as a chart period. URLs may include query parameters and fragments. The extension does not copy the site's cookies or Web Storage into this description.
+- Ordinary windows use `chrome.storage.local`. At browser startup and extension installation or update, the extension removes descriptions older than 30 days. Incognito descriptions use `chrome.storage.session` only.
 - You can clear web card sign-in data at any time from **PeekPin → Settings → Browser → Clear**, or uninstall the extension to remove all browser-side state immediately.
 
 ## Permissions Explained
@@ -31,10 +32,10 @@ When you actively select a web page element to pin (or explicitly click **Resync
 | --- | --- |
 | `nativeMessaging` | Communicate directly with the local PeekPin macOS desktop app (`com.peekpin.bridge`). |
 | `tabs` | Identify the active tab, read page URL/title/zoom, and detach a tab into its own window when falling back to browser capture. |
-| `scripting` | Inject the local element picker (`content/picker.js`) and DOM mirror (`content/mirror.js`, `content/mirror-runtime.js`) into the tab you choose to pin. |
+| `scripting` | Inject the local element picker (`content/picker.js`) and DOM mirror (`content/mirror.js`, `content/mirror-runtime.js`, `content/identity-runtime.js`) into the tab you choose to pin. |
 | `cookies` | Read cookies for the specific site you pin so the local PeekPin web card reflects your existing sign-in state without asking you to sign in again. |
 | Host access (`http://*/*`, `https://*/*`) | Allow pinning elements and mirroring updates on any website you choose to pin. |
-| `storage` | Persist a random local `profileID` and keep MV3 service-worker session state across restarts. |
+| `storage` | Store the local profile ID, pinned site origins, target descriptions and session state. |
 | `alarms` | Periodically reconnect to the local PeekPin desktop app if it restarts. |
 
 ## Chrome Web Store Limited Use

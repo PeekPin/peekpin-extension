@@ -931,6 +931,174 @@
     return Array.from(origins);
   }
 
+  const GH_COMMENT_ID = /^(?:(?:issuecomment|pullrequestreviewcomment|pullrequestreview|discussioncomment|discussion)-?\d+|discussion_r\d+)$/;
+
+  function semanticSegmentFor(el) {
+    const tag = el.tagName.toLowerCase();
+    const parent = parentOf(el);
+    let nthSuffix = "";
+    if (parent) {
+      const sameTag = Array.from(childrenOf(parent)).filter((c) => c.tagName === el.tagName);
+      if (sameTag.length > 1) nthSuffix = `:nth-of-type(${sameTag.indexOf(el) + 1})`;
+    }
+    const testId = el.getAttribute?.("data-testid");
+    if (testId && !/^[0-9]+$/.test(testId)) {
+      return `[data-testid=${JSON.stringify(testId)}]${nthSuffix}`;
+    }
+    if (hasStableId(el)) return "#" + CSS.escape(elementId(el));
+    const role = el.getAttribute?.("role");
+    if (role) return `${tag}[role=${JSON.stringify(role)}]${nthSuffix}`;
+    const aria = el.getAttribute?.("aria-label");
+    if (aria && !/\d/.test(aria)) return `${tag}[aria-label=${JSON.stringify(aria)}]${nthSuffix}`;
+    return tag + nthSuffix;
+  }
+
+  function semanticSelectorWithin(target, root) {
+    if (!target || !root || target === root) return null;
+    if (typeof root.querySelectorAll !== "function") return null;
+    const parts = [];
+    for (let cur = target; cur && cur !== root; cur = parentOf(cur)) {
+      parts.unshift(semanticSegmentFor(cur));
+      const candidate = parts.join(" > ");
+      try {
+        const matches = root.querySelectorAll(candidate);
+        if (matches.length === 1 && matches[0] === target) return candidate;
+      } catch {}
+    }
+    const fallback = parts.join(" > ");
+    try {
+      const matches = root.querySelectorAll(fallback);
+      if (matches.length === 1 && matches[0] === target) return fallback;
+    } catch {}
+    return null;
+  }
+
+  function identitySubSelector(anchor, root) {
+    if (!anchor || !root || anchor === root) return null;
+    const semantic = semanticSelectorWithin(anchor, root);
+    if (semantic) return semantic;
+    const unique = uniqueSelectorFor(anchor, root);
+    if (!unique) return null;
+    try {
+      const matches = root.querySelectorAll(unique);
+      if (matches.length === 1 && matches[0] === anchor) return unique;
+    } catch {}
+    return null;
+  }
+
+  // 只有完整源页面能证明选择器唯一。序号、虚拟列表的槽位和状态样式都不能证明内容身份。
+  function uniqueAnchor(el, selector) {
+    try {
+      const hits = document.documentElement.querySelectorAll(selector);
+      return hits.length === 1 && hits[0] === el;
+    } catch { return false; }
+  }
+
+  function moduleSelector(el) {
+    const tag = el.tagName.toLowerCase();
+    const id = elementId(el);
+    if (hasStableId(el) && !globalThis.__pinIdentity.genericID.test(id)) {
+      const selector = "#" + CSS.escape(id);
+      if (uniqueAnchor(el, selector)) return selector;
+    }
+    for (const name of ["data-testid", "data-test-id", "data-qa", "aria-label"]) {
+      const value = el.getAttribute(name);
+      if (!value || value.length > 96 || /[\r\n]|^\d+$/.test(value)) continue;
+      const selector = tag + "[" + name + "=" + JSON.stringify(value) + "]";
+      if (uniqueAnchor(el, selector)) return selector;
+    }
+    const classes = elementClasses(el).filter(c => /^[a-z][\w-]{2,63}$/i.test(c)
+      && !isGeneratedClass(c) && !/^(is-|has-|js-|active$|selected$|hidden$|show$|open$|flex$|grid$|container$|wrapper$|content$|card$|item$|row$|col$)/i.test(c));
+    const selector = tag + classes.slice(0, 2).map(c => "." + CSS.escape(c)).join("");
+    return classes.length && uniqueAnchor(el, selector) ? selector : null;
+  }
+
+  /// 站点适配器：提取稳定的内容身份，供休眠重绑、跨导航复活和卡片独立页定位使用。
+  function buildIdentity(anchorElement, canonical, selector) {
+    if (!anchorElement) return null;
+    const host = location.hostname.toLowerCase();
+    const textQuote = ((anchorElement.innerText || "").trim()).slice(0, 160) || null;
+    const isX = host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com");
+    if (isX && canonical) {
+      const article = anchorElement.closest("article");
+      let statusId = null;
+      let statusPath = null;
+      try {
+        const parsed = new URL(canonical.url, location.origin);
+        const hit = FEED_STATUS_PATH.exec(parsed.pathname);
+        if (hit) {
+          statusId = hit[0].split("/status/")[1];
+          statusPath = hit[0];
+        }
+      } catch {}
+      if (article && statusId && statusPath) {
+        const rootSelector = `article:has(a[href=${JSON.stringify(statusPath)}], a[href^=${JSON.stringify(`${statusPath}/`)}])`;
+        const subSelector = identitySubSelector(anchorElement, article);
+        if (anchorElement !== article && !subSelector) return null;
+        return {
+          key: `x:status:${statusId}`,
+          rootSelector,
+          subSelector,
+          permalink: canonical.url,
+          textQuote
+        };
+      }
+    }
+    if (host === "github.com" || host.endsWith(".github.com")) {
+      for (let cur = anchorElement; cur && cur !== document.body; cur = parentOf(cur)) {
+        const id = elementId(cur);
+        if (id && GH_COMMENT_ID.test(id)) {
+          const subSelector = identitySubSelector(anchorElement, cur);
+          if (anchorElement !== cur && !subSelector) return null;
+          return {
+            key: `gh:comment:${id}`,
+            rootSelector: "#" + CSS.escape(id),
+            subSelector,
+            permalink: `${location.origin}${location.pathname}${location.search}#${id}`,
+            textQuote
+          };
+        }
+        for (const attr of ["data-tagsearch-path", "data-path", "data-file-path"]) {
+          const pathValue = cur.getAttribute?.(attr);
+          if (pathValue) {
+            const subSelector = identitySubSelector(anchorElement, cur);
+            if (anchorElement !== cur && !subSelector) return null;
+            return {
+              key: `gh:file:${pathValue}`,
+              rootSelector: `${cur.tagName.toLowerCase()}[${attr}=${JSON.stringify(pathValue)}]`,
+              subSelector,
+              permalink: location.href,
+              textQuote
+            };
+          }
+        }
+      }
+    }
+    // 业务主键优先于槽位 id。列表内的子元素只能在原条目内重找，不能跟着原序号走。
+    for (let cur = anchorElement; cur && cur !== document.body; cur = parentOf(cur)) {
+      for (const attr of globalThis.__pinIdentity.entityAttributes) {
+        const value = cur.getAttribute(attr);
+        if (!value || value.length > 128 || /[\r\n]/.test(value)) continue;
+        const rootSelector = cur.tagName.toLowerCase() + "[" + attr + "=" + JSON.stringify(value) + "]";
+        if (!uniqueAnchor(cur, rootSelector)) continue;
+        const subSelector = identitySubSelector(anchorElement, cur);
+        if (anchorElement !== cur && !subSelector) return null;
+        return { key: "dom:entity:" + rootSelector, rootSelector, subSelector, permalink: location.href, textQuote };
+      }
+      if (/^(LI|TR|ARTICLE)$/.test(cur.tagName) || /^(listitem|row|option|article|tab)$/.test(cur.getAttribute("role"))) return null;
+    }
+    let depth = 0;
+    for (let cur = anchorElement; cur && cur !== document.body && depth < 3; cur = parentOf(cur), depth += 1) {
+      const rootSelector = moduleSelector(cur);
+      if (!rootSelector) continue;
+      const subSelector = identitySubSelector(anchorElement, cur);
+      if (anchorElement !== cur && !subSelector) continue;
+      const key = rootSelector.startsWith("#") ? "dom:id:" + elementId(cur) : "dom:module:" + rootSelector;
+      return { key, rootSelector, subSelector, permalink: location.href, textQuote };
+    }
+    return null;
+  }
+
   async function commitSelection(anchorElement, initialRect, cropOffsetInElement) {
     const canonical = resolveCanonicalFeedTarget(anchorElement);
     const selector = canonical?.selector ?? (anchorElement ? uniqueSelectorFor(anchorElement) : null);
@@ -939,6 +1107,12 @@
     const textSnippet = anchorElement ? (anchorElement.innerText || "").trim().slice(0, 80) : null;
     const chromeBarHeight = Math.max(0, window.outerHeight - window.innerHeight);
 
+    const anchor = buildIdentity(anchorElement, canonical, selector);
+    const identity = anchor && {
+      ...anchor, version: 2,
+      pageKey: globalThis.__pinIdentity.pageKey(targetURL),
+      viewState: globalThis.__pinIdentity.viewState(anchorElement)
+    };
     const payload = {
       url: targetURL,
       title: document.title || location.hostname,
@@ -957,7 +1131,8 @@
           tag: anchorElement ? anchorElement.tagName.toLowerCase() : null,
           textSnippet: textSnippet || null,
           rectInViewport: anchorElement ? anchorElement.getBoundingClientRect() : initialRect
-        }
+        },
+        identity
       },
       preferCaptureFallback: false,
       freezeOnPin: state.freezeMode,
@@ -994,7 +1169,7 @@
 
     if (res && res.ok) {
       // 钉住消息先发出去，再发镜像快照：主应用收到快照时卡片多半已经建好（没建好也会先存着）。
-      if (payload.mirrorID) window.__peekPinMirror.start(payload.mirrorID, anchorElement, selector);
+      if (payload.mirrorID) window.__peekPinMirror.start(payload.mirrorID, anchorElement, selector, payload.target.identity);
       stopPicker(true);
     } else {
       // sendMessage 异常（例如 SW 被回收）时再通知后台清一次选区记录；明确收到 ok=false 时后台已清完并弹提示。

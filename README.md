@@ -33,6 +33,7 @@ See [PRIVACY.md](./PRIVACY.md) for the full breakdown of every permission.
 ├── background.js             # Service worker: Native Messaging bridge, tab detach & session collection
 ├── content/
 │   ├── picker.js             # In-page element hover/drag picker & CSS selector generator
+│   ├── identity-runtime.js   # Page keys, element anchors and view state shared with WebKit
 │   ├── mirror.js             # Live DOM/style mirror & input replay for pinned elements
 │   └── mirror-runtime.js     # Shared mirror runtime helpers
 ├── _locales/

@@ -1,3 +1,4 @@
+importScripts("content/identity-runtime.js");
 const NATIVE_HOST = "com.peekpin.bridge";
 const EXTENSION_VERSION = "0.1.3";
 const WEBSITE_URL = "https://peekpin.com";
@@ -24,7 +25,8 @@ const PIN_SOURCE_TABS_KEY = "pinSourceTabs";
 const MAX_PIN_SOURCE_TABS = 200;
 const MIRROR_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
 // 在 hello 里告诉主应用本扩展支持哪些能力（和 PinBridge 的 BridgeCapability 一致）；主应用只对声明过的能力发新指令。
-const CAPABILITIES = ["detachTab.confirm", "detachTab.verifySource", "detachTab.recheckSource", "collectSession.sourceTab"];
+const CAPABILITIES = ["detachTab.confirm", "detachTab.verifySource", "detachTab.recheckSource", "collectSession.sourceTab",
+  "openWebLink", "focusSourceTab"];
 
 // 连接断开（主应用退出或重启）后定时重连：前 RECONNECT_FAST_ATTEMPTS 次每半分钟一次，
 // 之后每 5 分钟一次，累计达到 RECONNECT_MAX_ATTEMPTS 后停止轮询，避免长期后台唤醒；
@@ -58,6 +60,9 @@ function runResponder(task, sendResponse) {
     try { sendResponse({ ok: false, error: String(err?.message || err) }); } catch {}
   });
 }
+
+chrome.runtime.onInstalled?.addListener(() => { quiet(pruneExpiredMirrorDescriptors()); });
+chrome.runtime.onStartup?.addListener(() => { quiet(pruneExpiredMirrorDescriptors()); });
 
 self.addEventListener("unhandledrejection", (event) => {
   try { console.debug("[PeekPin] unhandled rejection:", event.reason?.message || event.reason); } catch {}
@@ -355,6 +360,7 @@ async function handleHostDisconnected(reason = "offline", { schedule = true } = 
   } else if (isPersistentHostMissing(nextState) && chrome.alarms) {
     await chrome.alarms.clear(RECONNECT_ALARM);
   }
+  quiet(pauseMirrorsForHost());
   // 选区中途宿主断线时立刻结束选区并弹出页内引导，避免框选结束后悄无声息消失。
   const ended = await withPickState(() => endPickIf(() => true));
   if (ended) {
@@ -404,9 +410,14 @@ async function handleNativeMessage(message) {
       }
       break;
     case "mirrorResend":
+      if (typeof message.mirrorID === "string") {
+        await forwardMirrorCommand(message.mirrorID, "PIN_MIRROR_RESEND");
+      }
+      break;
     case "mirrorStop":
       if (typeof message.mirrorID === "string") {
-        await forwardMirrorCommand(message.mirrorID, message.type === "mirrorResend" ? "PIN_MIRROR_RESEND" : "PIN_MIRROR_STOP");
+        const final = message.final === true;
+        await forwardMirrorCommand(message.mirrorID, "PIN_MIRROR_STOP", { final });
       }
       break;
     case "mirrorInput":
@@ -417,6 +428,16 @@ async function handleNativeMessage(message) {
     case "mirrorClick":
       if (typeof message.mirrorID === "string" && typeof message.mid === "number") {
         await forwardMirrorCommand(message.mirrorID, "PIN_MIRROR_INPUT", { mid: message.mid, input: { kind: "click" } });
+      }
+      break;
+    case "openWebLink":
+      if (typeof message.url === "string" && isWebURL(message.url)) {
+        await openWebLinkInSourceBrowser(message);
+      }
+      break;
+    case "focusSourceTab":
+      if (typeof message.sourceTabID === "number") {
+        await focusSourceTab(message.sourceTabID, typeof message.mirrorID === "string" ? message.mirrorID : null);
       }
       break;
     case "collectSession":
@@ -853,7 +874,7 @@ async function startPickInTab(tab, { launchApp = false, attempt = beginPickAttem
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ["content/mirror-runtime.js", "content/mirror.js", "content/picker.js"]
+      files: ["content/identity-runtime.js", "content/mirror-runtime.js", "content/mirror.js", "content/picker.js"]
     });
     // 打开选区也排进队列：注入期间这次选区已被撤销，就不再在那个标签页里打开。
     let started = false;
@@ -919,8 +940,17 @@ async function cancelCurrentPick() {
 /// 镜像会话在哪个标签页里。存在 session 存储里：Service Worker 被回收重启后还能找到。
 /// 每个会话单独一个键：几个镜像同时登记时不会互相覆盖（读整张表改了再写回会丢掉别人刚写的）。
 const MIRROR_KEY_PREFIX = "mirrorTab:";
+const MIRROR_DESCRIPTOR_PREFIX = "mirrorDesc:";
+const MIRROR_NOTIFIED_PREFIX = "mirrorNav:";
+const MIRROR_DESCRIPTOR_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 let mirrorEventQueue = Promise.resolve();
 const mirrorKey = (mirrorID) => MIRROR_KEY_PREFIX + mirrorID;
+function enqueueMirrorSerial(task) {
+  const run = mirrorEventQueue.then(task);
+  mirrorEventQueue = run.catch(() => {});
+  return run;
+}
+const mirrorDescKey = (mirrorID) => MIRROR_DESCRIPTOR_PREFIX + mirrorID;
 
 async function mirrorTab(mirrorID) {
   const key = mirrorKey(mirrorID);
@@ -932,8 +962,100 @@ async function rememberMirrorTab(mirrorID, tabID) {
   await chrome.storage.session.set({ [mirrorKey(mirrorID)]: tabID });
 }
 
-async function forgetMirrorTabs(mirrorIDs) {
-  if (mirrorIDs.length > 0) await chrome.storage.session.remove(mirrorIDs.map(mirrorKey));
+async function forgetMirrorTabs(mirrorIDs, { dropDescriptors = false } = {}) {
+  if (mirrorIDs.length === 0) return;
+  await chrome.storage.session.remove(mirrorIDs.flatMap((id) => [mirrorKey(id), MIRROR_NOTIFIED_PREFIX + id]));
+  if (dropDescriptors) {
+    const descKeys = mirrorIDs.map(mirrorDescKey);
+    await chrome.storage.local.remove(descKeys);
+    await chrome.storage.session.remove(descKeys);
+  }
+}
+
+async function markMirrorNavigatedNotified(mirrorID) {
+  await chrome.storage.session.set({ [MIRROR_NOTIFIED_PREFIX + mirrorID]: Date.now() });
+}
+
+async function wasMirrorNavigatedNotified(mirrorID) {
+  const key = MIRROR_NOTIFIED_PREFIX + mirrorID;
+  const stored = await chrome.storage.session.get(key);
+  return Boolean(stored[key]);
+}
+
+async function clearMirrorNavigatedNotified(mirrorID) {
+  await chrome.storage.session.remove(MIRROR_NOTIFIED_PREFIX + mirrorID);
+}
+
+/// 普通会话的描述符存到 local（扩展更新/浏览器重启后仍能按内容身份把镜像重新挂回原标签页）；
+/// 无痕窗口只存 session，不落盘。
+async function rememberMirrorDescriptor(mirrorID, descriptor) {
+  const incognito = Boolean(descriptor.incognito);
+  const value = {
+    url: descriptor.url || null,
+    permalink: descriptor.permalink || null,
+    selector: descriptor.selector || null,
+    identity: descriptor.identity || null,
+    fallback: descriptor.fallback || null,
+    incognito,
+    sourceTabID: typeof descriptor.sourceTabID === "number" ? descriptor.sourceTabID : null,
+    savedAt: Date.now()
+  };
+  const storage = incognito ? chrome.storage.session : chrome.storage.local;
+  await storage.set({ [mirrorDescKey(mirrorID)]: value });
+}
+
+async function mirrorDescriptor(mirrorID) {
+  const key = mirrorDescKey(mirrorID);
+  try {
+    const stored = await chrome.storage.session.get(key);
+    if (stored[key] && typeof stored[key] === "object") return stored[key];
+  } catch {}
+  const stored = await chrome.storage.local.get(key);
+  const value = stored[key];
+  return value && typeof value === "object" ? value : null;
+}
+
+function matchesMirrorTab(tab, descriptor) {
+  if (!tab || !descriptor?.url || Boolean(tab.incognito) !== Boolean(descriptor.incognito)) return false;
+  const matches = url => samePageKey(url, descriptor.url) || Boolean(descriptor.permalink && samePageKey(url, descriptor.permalink));
+  return matches(tab.url) && (!tab.pendingUrl || matches(tab.pendingUrl));
+}
+
+async function pruneExpiredMirrorDescriptors() {
+  try {
+    const all = await chrome.storage.local.get(null);
+    const now = Date.now();
+    const expired = Object.entries(all)
+      .filter(([key, value]) => key.startsWith(MIRROR_DESCRIPTOR_PREFIX)
+        && (!value || typeof value !== "object" || (typeof value.savedAt === "number" && now - value.savedAt > MIRROR_DESCRIPTOR_TTL_MS)))
+      .map(([key]) => key);
+    if (expired.length > 0) await chrome.storage.local.remove(expired);
+  } catch {}
+}
+
+const samePageKey = globalThis.__pinIdentity.samePage;
+
+/// 在标签页里重新注入镜像脚本，并按描述符（身份/选择器）重新启动会话；revive 成功时脚本会自己发快照。
+async function reviveMirrorInTab(tabID, mirrorID, descriptor) {
+  if (typeof mirrorID !== "string" || !descriptor) return null;
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabID); } catch { tab = null; }
+  if (!tab) return null;
+  if (descriptor.incognito !== undefined && Boolean(tab.incognito) !== Boolean(descriptor.incognito)) return null;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabID },
+      files: ["content/identity-runtime.js", "content/mirror-runtime.js", "content/mirror.js"]
+    });
+  } catch {
+    return null;
+  }
+  try {
+    const reply = await chrome.tabs.sendMessage(tabID, { type: "PIN_MIRROR_REVIVE", mirrorID, descriptor });
+    return reply && reply.ok ? reply : null;
+  } catch {
+    return null;
+  }
 }
 
 async function mirrorsInTab(tabID) {
@@ -948,25 +1070,157 @@ function postMirrorDetached(mirrorID, reason) {
 }
 
 /// 把主应用的重发、点击、停止指令交给镜像所在标签页里的内容脚本。
-/// 会话已经不在了（浏览器重启过、页面里的会话没了、标签页没了）就告诉主应用镜像已失效，卡片马上改为自己打开网址。
+/// 会话已经不在了（浏览器重启过、页面里的会话没了、标签页没了）就告诉主应用镜像已失效。
 async function forwardMirrorCommand(mirrorID, type, extra = {}) {
   const tabID = await mirrorTab(mirrorID);
   let delivered = false;
-  if (tabID !== null) {
+  let reply = null;
+  const sendCommand = async (targetTabID) => {
     try {
-      const reply = await chrome.tabs.sendMessage(tabID, { ...extra, type, mirrorID });
-      delivered = Boolean(reply && reply.ok);
+      return await chrome.tabs.sendMessage(targetTabID, { ...extra, type, mirrorID });
     } catch {
-      delivered = false;
+      return null;
     }
+  };
+  if (tabID !== null) {
+    reply = await sendCommand(tabID);
+    delivered = Boolean(reply && reply.ok);
   }
   // 停止只是让页面里的会话停下来（见 mirror.js 的 pauseSession），路由留着：卡片从独立登录切回共享登录时，
   // 重发还要送到这个标签页。标签页关了或换页时路由随 detachMirrorsInTab 一起清掉。
-  if (type === "PIN_MIRROR_STOP") return;
-  if (!delivered) {
-    await forgetMirrorTabs([mirrorID]);
-    postMirrorDetached(mirrorID, "sessionGone");
+  if (type === "PIN_MIRROR_STOP") {
+    if (extra.final === true) {
+      await forgetMirrorTabs([mirrorID], { dropDescriptors: true });
+    }
+    return;
   }
+  // 扩展更新/浏览器重启后内容脚本没了，或路由丢了：按内容描述符在对应标签页重新注入并恢复镜像。
+  let revived = false;
+  if (!delivered) {
+    const descriptor = await mirrorDescriptor(mirrorID);
+    if (descriptor && descriptor.url) {
+      let targetTabID = tabID;
+      if (targetTabID === null) {
+        try {
+          const tabs = await chrome.tabs.query({});
+          const matching = tabs.filter((tab) => matchesMirrorTab(tab, descriptor));
+          targetTabID = (matching.find((tab) => tab.id === descriptor.sourceTabID) || matching[0])?.id ?? null;
+        } catch {
+          targetTabID = null;
+        }
+      }
+      if (targetTabID !== null) {
+        let tab = null;
+        try { tab = await chrome.tabs.get(targetTabID); } catch { tab = null; }
+        if (matchesMirrorTab(tab, descriptor)) {
+          await rememberMirrorTab(mirrorID, targetTabID);
+          const reviveReply = await reviveMirrorInTab(targetTabID, mirrorID, descriptor);
+          if (reviveReply) {
+            revived = true;
+            await clearMirrorNavigatedNotified(mirrorID);
+            if (type === "PIN_MIRROR_RESEND") {
+              delivered = true;
+              reply = reviveReply;
+            } else {
+              reply = await sendCommand(targetTabID);
+              delivered = Boolean(reply && reply.ok);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!delivered) {
+    if (revived) {
+      await forgetMirrorTabs([mirrorID]);
+    }
+    // 页面还在加载/路由先留着：等 complete 时的 verifyMirrorsInTab 再试一次复活。
+    postMirrorDetached(mirrorID, "sessionGone");
+    return;
+  }
+  clearMirrorNavigatedNotified(mirrorID);
+  // 重发落到休眠会话上：告诉主应用当前处于休眠，直接显示已有快照，别干等 3 秒超时。
+  if (reply && reply.dormant) {
+    void postIfConnected({ type: "mirrorEvent", mirror: { kind: "dormant", mirrorID, seq: 0, reason: "lost", sentAt: Date.now() } });
+  }
+}
+
+/// 在源浏览器里打开卡片里的链接：同窗口、源标签页旁边；默认前台聚焦，⌘-点击为后台。
+async function openWebLinkInSourceBrowser(message) {
+  const active = message.background !== true;
+  const sourceTabID = typeof message.sourceTabID === "number" ? message.sourceTabID : null;
+  let sourceTab = null;
+  if (sourceTabID !== null) {
+    try { sourceTab = await chrome.tabs.get(sourceTabID); } catch { sourceTab = null; }
+  }
+  const props = { url: message.url, active };
+  if (message.incognito === true && sourceTab && !sourceTab.incognito) sourceTab = null;
+  if (sourceTab) {
+    if (typeof sourceTab.windowId === "number") props.windowId = sourceTab.windowId;
+    if (typeof sourceTab.index === "number") props.index = sourceTab.index + 1;
+    if (typeof sourceTab.id === "number") props.openerTabId = sourceTab.id;
+  } else if (message.incognito === true) {
+    // 无痕源标签页已不在：只能落到已有无痕窗口，绝不新开普通窗口污染历史。
+    let incognitoWindowID = null;
+    try {
+      if (chrome.windows && typeof chrome.windows.getAll === "function") {
+        const wins = await chrome.windows.getAll({ populate: false, windowTypes: ["normal"] });
+        incognitoWindowID = wins.find((w) => w.incognito)?.id ?? null;
+      }
+    } catch {
+      incognitoWindowID = null;
+    }
+    if (typeof incognitoWindowID !== "number") return;
+    props.windowId = incognitoWindowID;
+  }
+  try {
+    const created = await chrome.tabs.create(props);
+    if (active && created && typeof created.windowId === "number" && chrome.windows && typeof chrome.windows.update === "function") {
+      await chrome.windows.update(created.windowId, { focused: true });
+    }
+  } catch (err) {
+    console.warn("[PeekPin] openWebLink failed:", err);
+  }
+}
+
+/// 把源标签页切回前台，并让页面把目标滚回视野并高亮，对应休眠状态条里的「定位源页」。
+async function focusSourceTab(tabID, mirrorID = null) {
+  try {
+    // 标签页编号在重启后可能被复用，路由也会在用户离开原页后暂留。
+    if (!mirrorID) return;
+    const descriptor = await mirrorDescriptor(mirrorID);
+    const routed = await mirrorTab(mirrorID);
+    if (routed === null && descriptor?.sourceTabID != null && descriptor.sourceTabID !== tabID) return;
+    tabID = routed ?? tabID;
+    const tab = await chrome.tabs.get(tabID);
+    if (!matchesMirrorTab(tab, descriptor)) return;
+    if (typeof chrome.tabs.update === "function") await chrome.tabs.update(tabID, { active: true });
+    if (tab && typeof tab.windowId === "number" && chrome.windows && typeof chrome.windows.update === "function") {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    }
+    try {
+      await chrome.tabs.sendMessage(tabID, { type: "PIN_LOCATE_TARGET", mirrorID });
+    } catch {
+      // 页面里没有内容脚本（换页后尚未复活）时只切前台。
+    }
+  } catch (err) {
+    console.warn("[PeekPin] focusSourceTab failed:", err);
+  }
+}
+
+/// 主应用断开：让页面里的镜像会话暂停观察器与扫描，保留路由和会话，重连后的重发会重新激活。
+async function pauseMirrorsForHost() {
+  try {
+    if (nativePort && nativePortState?.confirmed) return;
+    const all = await chrome.storage.session.get(null);
+    const tabIDs = new Set(Object.entries(all)
+      .filter(([key]) => key.startsWith(MIRROR_KEY_PREFIX) && typeof all[key] === "number")
+      .map(([, value]) => value));
+    for (const tabID of tabIDs) {
+      if (nativePort && nativePortState?.confirmed) return;
+      try { await chrome.tabs.sendMessage(tabID, { type: "PIN_MIRROR_HOST_PAUSED" }); } catch {}
+    }
+  } catch {}
 }
 
 async function inspectDetachSource({ type, tabID, sourceDocumentID, sourcePageURL, mirrorID, selector }) {
@@ -1188,20 +1442,58 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   quiet(withPickState(async () => {
     if (await endPickIf((pick) => pick.tabID === tabId)) void postIfConnected({ type: "pickCancelled" });
   }));
-  quiet(detachMirrorsInTab(tabId, "tabClosed"));
+  quiet(detachMirrorsInTab(tabId, "tabClosed", { dropDescriptors: true }));
   quiet(forgetPinSourceTab(tabId));
 });
 
 // 整页刷新、跳到别的网址时内容脚本跟着页面销毁，来不及自己说一声；单页应用的站内跳转不触发 loading，由内容脚本自己处理。
+// 不在 loading 时立刻拆镜像：SPA 也可能上报 loading，等 complete 后逐个核对页面里还有没有镜像会话才算真的换页。
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === "complete") {
     quiet(syncSingleTabPopup(tabId, tab));
   }
-  if (changeInfo.status !== "loading") return;
-  invalidatePickAttemptForTab(tabId);
-  quiet(detachMirrorsInTab(tabId, "navigated"));
-  quiet(endPickInNavigatedTab(tabId));
+  if (changeInfo.status === "loading") {
+    invalidatePickAttemptForTab(tabId);
+    quiet(endPickInNavigatedTab(tabId));
+    return;
+  }
+  if (changeInfo.status === "complete") {
+    quiet(enqueueMirrorSerial(() => verifyMirrorsInTab(tabId)));
+  }
 });
+
+/// 页面加载完成后核对：标签页里的内容脚本还在、镜像会话还在（同文档 SPA 跳转）就保留路由；不在了才是真的换页。
+async function verifyMirrorsInTab(tabID) {
+  const ids = await mirrorsInTab(tabID);
+  if (ids.length === 0) return;
+  let tab = null;
+  try { tab = await chrome.tabs.get(tabID); } catch { tab = null; }
+  for (const mirrorID of ids) {
+    let reply = null;
+    try {
+      // 同文档 SPA 跳转后 originURL 已经变了，只按会话是否还在判断文档有没有被换掉。
+      reply = await chrome.tabs.sendMessage(tabID, { type: "PIN_MIRROR_ALIVE", mirrorID });
+    } catch {
+      reply = null;
+    }
+    if (reply && reply.ok) {
+      await clearMirrorNavigatedNotified(mirrorID);
+      continue;
+    }
+    // 整页加载后内容脚本没了：如果回到了源页面 URL（或同页重载），按描述符重新注入并复活镜像。
+    const descriptor = await mirrorDescriptor(mirrorID);
+    const reviveReply = matchesMirrorTab(tab, descriptor) ? await reviveMirrorInTab(tabID, mirrorID, descriptor) : null;
+    if (reviveReply) {
+      await clearMirrorNavigatedNotified(mirrorID);
+      continue;
+    }
+    // 保留路由和描述符：用户从 bfcache 后退或回到原 URL 时还能复活；同一轮离开只提示一次。
+    if (!(await wasMirrorNavigatedNotified(mirrorID))) {
+      await markMirrorNavigatedNotified(mirrorID);
+      postMirrorDetached(mirrorID, "navigated");
+    }
+  }
+}
 
 /// 选区所在的页面换掉了：选区界面随旧页面一起没了，主应用还以为在选区，告诉它已取消。
 /// 万一是没换文档的站内跳转，选区界面还在，也一并关掉，两边保持一致。
@@ -1219,9 +1511,9 @@ async function endPickInNavigatedTab(tabId) {
 }
 
 /// 标签页关了或换页了：里面的镜像都断了，告诉主应用（卡片改为自己打开网址），并忘掉这些会话。
-async function detachMirrorsInTab(tabId, reason) {
+async function detachMirrorsInTab(tabId, reason, { dropDescriptors = false } = {}) {
   const ids = await mirrorsInTab(tabId);
-  await forgetMirrorTabs(ids);
+  await forgetMirrorTabs(ids, { dropDescriptors });
   for (const mirrorID of ids) postMirrorDetached(mirrorID, reason);
 }
 
@@ -1359,6 +1651,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sourceTabID: tabID,
         sourceDocumentID: sender.documentId,
         sourcePageURL: sender.url ?? tabURL,
+        incognito,
         initialZoom,
         session: {
           cookies,
@@ -1367,7 +1660,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       };
       // 镜像会话归属这个标签页：之后只有这个标签页能上报它的镜像事件。先登记再发，主应用要镜像时找得到。
-      if (mirrorID) await rememberMirrorTab(mirrorID, tabID);
+      if (mirrorID) {
+        await rememberMirrorTab(mirrorID, tabID);
+        await rememberMirrorDescriptor(mirrorID, {
+          url: payload.sourcePageURL || tabURL,
+          permalink: payload.target && payload.target.identity ? payload.target.identity.permalink : null,
+          selector: payload.target && typeof payload.target.selector === "string" ? payload.target.selector : null,
+          identity: payload.target && payload.target.identity ? payload.target.identity : null,
+          fallback: payload.target && payload.target.fallback ? payload.target.fallback : null,
+          incognito,
+          sourceTabID: tabID
+        });
+      }
       await rememberPinSourceTab(tabID);
       if (!incognito) await authorizeSessionOrigin(tabURL);
       const posted = await postToNativeDetailed({ type: "pinWebTarget", payload }, { launchApp: true });
@@ -1382,7 +1686,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         reason = hostState === "connected" ? reason : hostState;
       }
       if (!ok) {
-        if (mirrorID) await forgetMirrorTabs([mirrorID]);
+        if (mirrorID) await forgetMirrorTabs([mirrorID], { dropDescriptors: true });
         await withPickState(() => endPickIf((pick) => pick.tabID === tabID));
         if (typeof tabID === "number") {
           await showInPageNotice(tabID, reason);
@@ -1401,7 +1705,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tabID = sender.tab.id;
       const run = mirrorEventQueue.then(async () => {
         if (await mirrorTab(event.mirrorID) !== tabID) return;
-        if (event.kind === "detached") await forgetMirrorTabs([event.mirrorID]);
+        if (event.kind === "detached" && ["tabClosed", "navigated", "sessionGone"].includes(event.reason)) {
+          await forgetMirrorTabs([event.mirrorID]);
+        }
         void postIfConnected({ type: "mirrorEvent", mirror: event });
       });
       mirrorEventQueue = run.catch(() => {});

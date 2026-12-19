@@ -9,12 +9,25 @@
 
   const { attributes: attrs, inputKinds: kinds, dom, containsAcrossShadow: isInsideTarget,
     parentElementAcrossShadow: parentAcrossShadow } = window.__pinMirrorRuntime;
+  const identityRules = globalThis.__pinIdentity;
   const sessions = new Map();
   // 源页面节点 → 镜像编号。只记在这里，不往网页 DOM 里写东西。
   const mids = new WeakMap();
   // 反查：卡片上操作了哪个编号，就在源页面上回放到哪个元素。WeakRef 不拦着网页回收节点。
   const nodesByMid = new Map();
   let nextMid = 1;
+
+  // 整个页面共享的一套观察器：盯目标断开或虚拟列表回收；休眠会话则节流扫描候选元素，不在每个会话上各挂一个 body 观察器。
+  let pageObserver = null;
+  let liveWatchTimer = null;
+  let dormantScanTimer = null;
+  let pageVisibilityHandler = null;
+  const DORMANT_SCAN_INTERVAL_MS = 300;
+  const LIVE_CHECK_INTERVAL_MS = 120;
+  // 休眠太久后降低扫描频率（只在可见时保留低频检查），避免长开标签页一直全量查 DOM。
+  const DORMANT_LOW_POWER_AFTER_MS = 30 * 60 * 1000;
+  const DORMANT_LOW_POWER_SCAN_INTERVAL_MS = 1500;
+  const DORMANT_MAX_WAIT_MS = 2 * 60 * 60 * 1000;
 
   const HIDDEN_TAB_NOTICE_COOLDOWN_MS = 60_000;
   // 内容指纹：钉住时目标里的词（拉丁词、汉字二元组）。读文字只取前 4000 字，控制大容器的开销。
@@ -122,7 +135,22 @@
   /// 尺寸始终和钉住时（钉住时没排版的，和第一次有尺寸时）比，不跟着漂。
   function matchesElementFingerprint(session, el) {
     const pinned = session.pinnedFingerprint;
-    if (!el || !pinned) return true;
+    if (!el?.isConnected || !identityRules.samePage(session.originURL, location.href)) return false;
+    if (session.identity?.key) {
+      if (!identityRules.positional.test(session.identity.subSelector || "")) return bestReacquireCandidate(session) === el;
+      // 序号只能确认仍在原位的同一节点，绝不授权重新绑定。必须先确认业务主键。
+      const root = identityRules.resolve(document, { ...session.identity, subSelector: null }).element;
+      if (!root?.contains(el) || identityRules.compareState(session.viewState, identityRules.viewState(el)) !== "matched") return false;
+      try {
+        const hits = root.querySelectorAll(session.identity.subSelector);
+        if (hits.length !== 1 || hits[0] !== el) return false;
+      } catch { return false; }
+    }
+    if (session.itemText != null) {
+      const current = readElementText(el).trim();
+      if (current !== session.itemText && (!session.itemText || !current.startsWith(session.itemText + " "))) return false;
+    }
+    if (!pinned) return true;
     const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
     const text = readElementText(el);
     const tokens = fingerprintTokens(text);
@@ -152,9 +180,10 @@
     return true;
   }
 
-  /// 目标节点没换、里面的内容被换成了别的条目（虚拟列表原地复用）：限频核对指纹，对不上就按丢失处理。
-  /// 返回 false 表示会话已经结束，调用方不要再发补丁。
+  /// 目标节点没换、里面的内容被换成了别的条目（虚拟列表原地复用）：限频核对指纹，对不上就休眠等元素回来。
+  /// 返回 false 表示调用方不要再发补丁。
   function verifyTargetStillPinned(session, { force = false } = {}) {
+    if (!identityRules.samePage(session.originURL, location.href) || session.identity || session.itemText != null) force = true;
     const now = Date.now();
     if (!force && now - session.lastFingerprintCheckAt < FINGERPRINT_CHECK_INTERVAL_MS) {
       scheduleTrailingFingerprintCheck(session);
@@ -162,8 +191,7 @@
     }
     session.lastFingerprintCheckAt = now;
     if (matchesElementFingerprint(session, session.target)) return true;
-    stopSession(session);
-    send({ kind: "detached", mirrorID: session.mirrorID, seq: session.seq + 1, reason: "lost" });
+    reacquire(session);
     return false;
   }
 
@@ -187,6 +215,13 @@
       nodesByMid.set(mid, new WeakRef(el));
     }
     return mid;
+  }
+
+  /// 重绑后的新目标沿用钉住时的 rootMid：卡片里原目标节点带着这个编号，直接原地替换子树即可。
+  function adoptRootMid(session, el) {
+    if (!session.rootMid || !el) return;
+    mids.set(el, session.rootMid);
+    nodesByMid.set(session.rootMid, new WeakRef(el));
   }
 
   function lookupNode(session, mid) {
@@ -453,9 +488,12 @@
   function handleMirrorInput(session, mid, input) {
     if (!session.target || !input || typeof input !== "object") return;
     if (input.kind === kinds.scroll && input.page === true) {
+      if (!identityRules.samePage(session.originURL, location.href) || !session.target.isConnected) return;
+      if (session.identity && !verifyTargetStillPinned(session, { force: true })) return;
       replayPageScroll(session, input);
       return;
     }
+    if (!verifyTargetStillPinned(session, { force: true })) return;
     if (input.kind === kinds.leave) {
       replayLeave(session, lookupNode(session, mid));
       return;
@@ -637,20 +675,6 @@
     }
   }
 
-  // MARK: - 页面可见性（切回前台时重置后台标签页提示状态）
-
-  function attachVisibilityListener(session) {
-    if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
-    if (session.visibilityHandler) return;
-    const handler = () => {
-      if (document.visibilityState === "visible") {
-        session.hiddenNoticeSentWhileHidden = false;
-      }
-    };
-    document.addEventListener("visibilitychange", handler);
-    session.visibilityHandler = handler;
-  }
-
   // MARK: - Canvas 内容比对与限量序列化
 
   function encodeCanvas(orig) {
@@ -732,6 +756,7 @@
       if (!session.canvasTimer && typeof setInterval === "function") {
         session.canvasTimer = setInterval(() => {
           if (!session.target || !session.target.isConnected) return;
+          if (!verifyTargetStillPinned(session)) return;
           const patches = diffCanvases(session);
           if (patches.length === 0) return;
           session.seq += 1;
@@ -1100,14 +1125,39 @@
   // MARK: - 会话
 
   function sendSnapshot(session) {
+    if (!session.target) return;
+    if (session.lastSnapshotHTML && !verifyTargetStillPinned(session, { force: true })) return;
+    if (!session.rootMid) session.rootMid = midOf(session.target);
     session.width = session.target.getBoundingClientRect().width;
     session.seq = 0;
     session.hasCanvas = false;
+    session.dormant = false;
+    session.dormantSince = 0;
     session.stylesKey = styleKey();
     session.stylesHTML = stylesHTML();
     const html = snapshotHTML(session);
+    session.lastSnapshotHTML = html;
+    session.lastBaseURL = location.href;
     syncCanvasTimer(session);
     send({ kind: "snapshot", mirrorID: session.mirrorID, seq: 0, html, baseURL: location.href });
+  }
+
+  /// 元素回来后原地重绑：样式变了先发 styles，再把新目标子树按原 rootMid 发 rebind，卡片不拆整只 WKWebView、不丢滚动位置。
+  function sendRebind(session) {
+    if (!session.target || !session.rootMid) return;
+    session.width = session.target.getBoundingClientRect().width;
+    session.hasCanvas = false;
+    const key = styleKey();
+    if (key !== session.stylesKey) {
+      session.stylesKey = key;
+      session.stylesHTML = stylesHTML();
+      session.seq += 1;
+      send({ kind: "styles", mirrorID: session.mirrorID, seq: session.seq, html: session.stylesHTML });
+    }
+    const html = serialize(session.target, session, { forSnapshot: true });
+    session.seq += 1;
+    send({ kind: "rebind", mirrorID: session.mirrorID, seq: session.seq, rootMid: session.rootMid, html });
+    syncCanvasTimer(session);
   }
 
   function styleKey() {
@@ -1177,23 +1227,25 @@
     send({ kind: "styles", mirrorID: session.mirrorID, seq: session.seq, html });
   }
 
-  /// 目标被网页重新渲染掉了：按钉住时的选择器再找一次，只有通过内容指纹校验才换绑，否则按丢失处理。
-  function reacquire(session) {
-    let next = null;
-    try {
-      next = session.selector ? document.querySelector(session.selector) : null;
-    } catch {
-      next = null;
-    }
-    if (next && next !== session.target && matchesElementFingerprint(session, next)) {
-      // 旧节点的编号不会再出现，它们的滚动锚点一并丢掉；整页位置是会话级的，保留。
-      session.scrollAnchors.clear();
-      attach(session, next);
-      sendSnapshot(session);
-      return;
-    }
-    stopSession(session);
-    send({ kind: "detached", mirrorID: session.mirrorID, seq: session.seq + 1, reason: "lost" });
+  /// 目标暂时找不到了（被虚拟列表卸载/回收）：不再结束会话，保留选择器、指纹、快照与 body 观察器，
+  /// 卡片继续显示最后内容；元素重新出现后按唯一身份重绑。真正的脱离（关标签页/换页）由后台负责。
+  function hibernate(session, reason = "lost") {
+    if (!session || sessions.get(session.mirrorID) !== session || session.dormant) return;
+    disconnectTargetObservers(session);
+    session.headWatch?.disconnect();
+    session.headWatch = null;
+    stopPopupWatch(session);
+    if (session.fingerprintTimer && typeof clearTimeout === "function") clearTimeout(session.fingerprintTimer);
+    session.fingerprintTimer = null;
+    if (session.canvasTimer && typeof clearInterval === "function") clearInterval(session.canvasTimer);
+    session.canvasTimer = null;
+    session.hoveredEl = null;
+    session.target = null;
+    session.dormant = true;
+    session.dormantSince = Date.now();
+    ensurePageWatcher();
+    scheduleDormantScan();
+    send({ kind: "dormant", mirrorID: session.mirrorID, seq: session.seq, reason });
   }
 
   function disconnectTargetObservers(session) {
@@ -1213,13 +1265,8 @@
 
   function disconnectObservers(session) {
     disconnectTargetObservers(session);
-    session.watchdog?.disconnect();
     session.headWatch?.disconnect();
-    session.watchdog = session.headWatch = null;
-    if (session.visibilityHandler && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-      document.removeEventListener("visibilitychange", session.visibilityHandler);
-    }
-    session.visibilityHandler = null;
+    session.headWatch = null;
     stopPopupWatch(session);
     if (session.fingerprintTimer && typeof clearTimeout === "function") {
       clearTimeout(session.fingerprintTimer);
@@ -1235,50 +1282,191 @@
   function stopSession(session) {
     disconnectObservers(session);
     sessions.delete(session.mirrorID);
+    refreshPageWatcher();
   }
 
   /// 卡片不再看镜像（开了独立登录，或卡片关了；主应用对这两种发的是同一个停止指令）：放掉观察器和对目标的强引用，
   /// 只留镜像编号、选择器和目标的弱引用。卡片切回共享登录再要镜像时据此接着镜像；卡片关了就一直停着，页面换掉时随之消失。
   function pauseSession(session) {
     disconnectObservers(session);
-    session.pausedTarget = new WeakRef(session.target);
+    if (session.target) session.pausedTarget = new WeakRef(session.target);
+    session.prePauseDormant = session.dormant;
     session.target = null;
+    session.dormant = false;
+    session.dormantSince = 0;
+    refreshPageWatcher();
   }
 
-  /// 接着镜像停下的会话：原元素还在页面上就用它，被网页重新渲染掉了就按选择器再找并核对指纹；对不上或找不到就告诉卡片镜像断了。
+  /// 休眠/暂停状态重连时补发最后一份快照和 dormant：卡片即使无本地缓存（无痕）也能显示最后画面，不必打开自己网页。
+  function sendDormantWithLastSnapshot(session) {
+    session.dormant = true;
+    session.dormantSince = Date.now();
+    session.target = null;
+    ensurePageWatcher();
+    scheduleDormantScan();
+    if (session.lastSnapshotHTML) {
+      send({ kind: "snapshot", mirrorID: session.mirrorID, seq: 0, html: session.lastSnapshotHTML,
+             baseURL: session.lastBaseURL || session.originURL });
+    }
+    send({ kind: "dormant", mirrorID: session.mirrorID, seq: 0, reason: "lost" });
+  }
+
+  // Reacquisition requires a unique anchor. A live node without one may keep
+  // streaming, but its position, text and dimensions never authorize a new node.
+  function bestReacquireCandidate(session) {
+    if (!identityRules.samePage(session.originURL, location.href)) return null;
+    const legacyID = !session.identity && /^#[a-z_][\w-]{1,95}$/i.test(session.selector);
+    const anchor = legacyID ? { key: "dom:id:" + session.selector.slice(1), rootSelector: session.selector } : session.identity;
+    const result = identityRules.resolve(document, anchor);
+    if (legacyID && result.element && !matchesElementFingerprint(session, result.element)) return null;
+    if (result.status !== "matched") return null;
+    if (identityRules.compareState(session.viewState, identityRules.viewState(result.element)) !== "matched") return null;
+    return result.element;
+  }
+
+  function reacquire(session) {
+    const next = bestReacquireCandidate(session);
+    if (!next) {
+      hibernate(session, "lost");
+      return false;
+    }
+    if (!matchesElementFingerprint(session, next)) {
+      hibernate(session, "lost");
+      return false;
+    }
+    adoptRootMid(session, next);
+    const hadSnapshot = Boolean(session.lastSnapshotHTML);
+    session.dormant = false;
+    session.dormantSince = 0;
+    observe(session, next);
+    if (hadSnapshot && session.rootMid) sendRebind(session);
+    else sendSnapshot(session);
+    return true;
+  }
+
+  /// 接着镜像停下的会话：原元素还在页面上就用它，被网页重新渲染掉了就按唯一身份找；对不上或找不到就休眠等待。
   function resumeSession(session) {
     const previous = session.pausedTarget?.deref();
     session.pausedTarget = null;
     let target = previous && previous.isConnected ? previous : null;
+    if (target && !matchesElementFingerprint(session, target)) target = null;
     if (!target) {
-      let next = null;
-      try {
-        next = session.selector ? document.querySelector(session.selector) : null;
-      } catch {
-        next = null;
-      }
-      if (next && matchesElementFingerprint(session, next)) {
-        target = next;
-        session.scrollAnchors.clear();
-      }
+      target = bestReacquireCandidate(session);
+      if (target) adoptRootMid(session, target);
     }
     if (!target) {
-      stopSession(session);
-      send({ kind: "detached", mirrorID: session.mirrorID, seq: session.seq + 1, reason: "lost" });
-      return;
+      session.prePauseDormant = false;
+      sendDormantWithLastSnapshot(session);
+      return false;
     }
+    session.prePauseDormant = false;
+    session.dormant = false;
+    session.dormantSince = 0;
     observe(session, target);
     sendSnapshot(session);
+    return true;
+  }
+
+  // MARK: - 页面共享观察器（目标断开检测 + 休眠重绑扫描）
+
+  function ensurePageWatcher() {
+    if (!pageObserver && typeof MutationObserver !== "undefined" && document.body) {
+      pageObserver = new MutationObserver(() => {
+        scheduleLiveCheck();
+        scheduleDormantScan();
+      });
+      pageObserver.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["id", "class", "aria-controls", "aria-selected", "aria-checked", "aria-busy", "aria-pressed", ...identityRules.entityAttributes] });
+      window.navigation?.addEventListener("currententrychange", scheduleLiveCheck);
+      window.addEventListener("hashchange", scheduleLiveCheck);
+      window.addEventListener("popstate", scheduleLiveCheck);
+    }
+    if (!pageVisibilityHandler && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      pageVisibilityHandler = () => {
+        if (document.visibilityState === "visible") {
+          for (const session of sessions.values()) session.hiddenNoticeSentWhileHidden = false;
+          scheduleDormantScan(0);
+        }
+      };
+      document.addEventListener("visibilitychange", pageVisibilityHandler);
+    }
+  }
+
+  function hasWatchedSessions() {
+    for (const session of sessions.values()) {
+      if (session.target || session.dormant) return true;
+    }
+    return false;
+  }
+
+  function refreshPageWatcher() {
+    if (hasWatchedSessions()) {
+      ensurePageWatcher();
+      return;
+    }
+    window.navigation?.removeEventListener("currententrychange", scheduleLiveCheck);
+    window.removeEventListener("hashchange", scheduleLiveCheck);
+    window.removeEventListener("popstate", scheduleLiveCheck);
+    pageObserver?.disconnect();
+    pageObserver = null;
+    if (liveWatchTimer && typeof clearTimeout === "function") clearTimeout(liveWatchTimer);
+    liveWatchTimer = null;
+    if (dormantScanTimer && typeof clearTimeout === "function") clearTimeout(dormantScanTimer);
+    dormantScanTimer = null;
+    if (pageVisibilityHandler && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", pageVisibilityHandler);
+    }
+    pageVisibilityHandler = null;
+  }
+
+  function scheduleLiveCheck() {
+    if (liveWatchTimer || typeof setTimeout !== "function") return;
+    liveWatchTimer = setTimeout(() => {
+      liveWatchTimer = null;
+      for (const session of sessions.values()) {
+        if (!session.target || session.dormant) continue;
+        if (!session.target.isConnected) reacquire(session);
+        else if (session.identity || !identityRules.samePage(session.originURL, location.href)) verifyTargetStillPinned(session);
+      }
+    }, LIVE_CHECK_INTERVAL_MS);
+  }
+
+  function scheduleDormantScan(delay = null) {
+    if (dormantScanTimer || typeof setTimeout !== "function") return;
+    let hasDormant = false;
+    let lowPower = false;
+    const now = Date.now();
+    for (const session of sessions.values()) {
+      if (!session.dormant) continue;
+      hasDormant = true;
+      if (session.dormantSince > 0 && now - session.dormantSince > DORMANT_LOW_POWER_AFTER_MS) lowPower = true;
+    }
+    if (!hasDormant) return;
+    let wait = delay;
+    if (wait === null) wait = lowPower ? DORMANT_LOW_POWER_SCAN_INTERVAL_MS : DORMANT_SCAN_INTERVAL_MS;
+    dormantScanTimer = setTimeout(() => {
+      dormantScanTimer = null;
+      if (document.visibilityState === "hidden") return;
+      const scanNow = Date.now();
+      for (const session of [...sessions.values()]) {
+        if (!session.dormant) continue;
+        // 休眠太久仍没等到元素：结束会话并交给卡片保留最后快照，避免长开标签页一直留观察器。
+        if (session.dormantSince > 0 && scanNow - session.dormantSince > DORMANT_MAX_WAIT_MS) {
+          stopSession(session);
+          send({ kind: "detached", mirrorID: session.mirrorID, seq: session.seq + 1, reason: "lost" });
+          continue;
+        }
+        reacquire(session);
+      }
+      refreshPageWatcher();
+    }, wait);
   }
 
   function observe(session, target) {
     attach(session, target);
-    attachVisibilityListener(session);
-    // 目标整块被换掉时它自己的观察器不会再触发，盯住页面看它还在不在。只做一次 isConnected 判断，开销很小。
-    session.watchdog = new MutationObserver(() => {
-      if (session.target && !session.target.isConnected) reacquire(session);
-    });
-    session.watchdog.observe(document.body, { childList: true, subtree: true });
+    session.headWatch?.disconnect();
+    session.headWatch = null;
+    ensurePageWatcher();
     // head 里加了样式（按需加载的组件样式、CSS-in-JS 新插的 <style>）；
     // 先过滤掉与样式无关的 <title>/<meta>/<script> 变化（如未读数刷新标题），避免每次跳数字都全量序列化所有 CSS 规则。
     function isStyleRelevantNode(node) {
@@ -1316,21 +1504,28 @@
     session.headWatch.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true });
   }
 
-  function start(mirrorID, target, selector) {
-    if (!mirrorID || !target) return;
-    const initialFingerprint = captureFingerprint(target);
-    const session = {
+  function makeSession(mirrorID, target, selector, identity, initialFingerprint, rootMid) {
+    return {
       mirrorID,
       selector,
+      identity: identity || null,
       originURL: location.href,
+      viewState: identity?.viewState || (target && identityRules.viewState(target)),
+      itemText: identityRules.isItem(target) || identityRules.positional.test(selector || "") ? readElementText(target).trim() : null,
+      pinnedWindowScroll: { x: window.scrollX || 0, y: window.scrollY || 0 },
       target: null,
       pausedTarget: null,
+      prePauseDormant: false,
+      rootMid,
+      dormant: false,
+      dormantSince: 0,
+      lastSnapshotHTML: null,
+      lastBaseURL: null,
       seq: 0,
       width: 0,
       stylesKey: "",
       stylesHTML: "",
       observer: null,
-      watchdog: null,
       headWatch: null,
       shadowRoots: new Set(),
       shadowObservers: [],
@@ -1342,7 +1537,6 @@
       // 卡片该停在哪：钉住时（首份快照）的滚动位置，之后只随卡片里的滚动更新。重发快照时按它写，不按源页当前位置写。
       scrollAnchors: new Map(),
       pageScrollAnchor: null,
-      visibilityHandler: null,
       hiddenNoticeSentWhileHidden: false,
       lastHiddenNoticeAt: 0,
       hoveredEl: null,
@@ -1355,9 +1549,100 @@
       popupObserver: null,
       popupTimer: null
     };
+  }
+
+  function start(mirrorID, target, selector, identity = null) {
+    if (!mirrorID || !target) return;
+    const initialFingerprint = captureFingerprint(target);
+    const rootMid = midOf(target);
+    const session = makeSession(mirrorID, target, selector, identity, initialFingerprint, rootMid);
     sessions.set(mirrorID, session);
     observe(session, target);
     sendSnapshot(session);
+  }
+
+  /// 导航复活时目标还没渲染出来（X/GitHub 前端渲染）：先建休眠会话，等 DOM 出现后由休眠扫描重绑并发快照。
+  function startDormant(mirrorID, descriptor) {
+    const fallback = descriptor && descriptor.fallback ? descriptor.fallback : null;
+    let fingerprint = null;
+    if (fallback && (fallback.textSnippet || fallback.rectInViewport)) {
+      fingerprint = createFingerprint(fallback.textSnippet || "", fallback.tag || "", fallback.rectInViewport || null);
+      if (!fingerprint.tokens.length && !(fingerprint.width > 0 && fingerprint.height > 0)) fingerprint = null;
+    }
+    const session = makeSession(mirrorID, null, descriptor ? descriptor.selector || null : null,
+                                 descriptor ? descriptor.identity || null : null, fingerprint, null);
+    session.originURL = descriptorPage(descriptor);
+    session.dormant = true;
+    session.dormantSince = Date.now();
+    sessions.set(mirrorID, session);
+    ensurePageWatcher();
+    scheduleDormantScan();
+    send({ kind: "dormant", mirrorID, seq: 0, reason: "lost" });
+  }
+
+  function descriptorPage(descriptor) {
+    if (!descriptor.url) return descriptor.identity?.pageKey || location.href;
+    return identityRules.samePage(descriptor.permalink, location.href) ? descriptor.permalink : descriptor.url;
+  }
+
+  function findTargetForDescriptor(descriptor) {
+    return bestReacquireCandidate({
+      originURL: descriptorPage(descriptor),
+      selector: descriptor.selector,
+      identity: descriptor.identity,
+      viewState: descriptor.identity?.viewState
+    });
+  }
+
+  function highlightElement(el) {
+    if (!el || !el.style) return;
+    const prevOutline = el.style.outline;
+    const prevOffset = el.style.outlineOffset;
+    el.style.outline = "2px solid rgba(10, 132, 255, 0.95)";
+    el.style.outlineOffset = "2px";
+    if (typeof setTimeout === "function") {
+      setTimeout(() => {
+        if (!el.isConnected) return;
+        el.style.outline = prevOutline || "";
+        el.style.outlineOffset = prevOffset || "";
+      }, 1500);
+    }
+  }
+
+  function locateTarget(target) {
+    if (target && typeof target.scrollIntoView === "function") {
+      try { target.scrollIntoView({ block: "center", inline: "nearest" }); } catch {}
+      highlightElement(target);
+      return true;
+    }
+    return false;
+  }
+
+  // 页面从 bfcache 恢复：冻结期间卡片已转为保留态，把当前快照再推一次即可复活镜像。
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pageshow", (event) => {
+      if (!event || !event.persisted) return;
+      for (const session of [...sessions.values()]) {
+        if (session.dormant) {
+          ensurePageWatcher();
+          scheduleDormantScan(0);
+          continue;
+        }
+        if (session.pausedTarget || !session.target) continue;
+        if (session.target.isConnected) {
+          sendSnapshot(session);
+          continue;
+        }
+        const next = bestReacquireCandidate(session);
+        if (next) {
+          adoptRootMid(session, next);
+          observe(session, next);
+          sendSnapshot(session);
+        } else {
+          hibernate(session, "lost");
+        }
+      }
+    });
   }
 
   // 回应 { ok }：这个页面里还有没有这个镜像会话。后台据此判断会话是否已失效（浏览器重启过、页面换过）。
@@ -1368,10 +1653,73 @@
       sendResponse({ ok: Boolean(session && session.originURL === location.href), originURL: session?.originURL });
       return;
     }
+    if (message.type === "PIN_MIRROR_ALIVE") {
+      const session = sessions.get(message.mirrorID);
+      sendResponse({ ok: Boolean(session) });
+      return;
+    }
+    if (message.type === "PIN_MIRROR_REVIVE") {
+      const descriptor = message.descriptor || {};
+      const existing = sessions.get(message.mirrorID);
+      if (existing) {
+        // 已有会话（可能是瞬时 sendMessage 失败触发的复活）：按重发处理，不重建指纹基线。
+        if (existing.target && existing.target.isConnected) {
+          sendSnapshot(existing);
+          sendResponse(existing.dormant ? { ok: true, dormant: true } : { ok: true });
+          return;
+        }
+        const resumed = resumeSession(existing);
+        sendResponse(resumed ? { ok: true } : { ok: true, dormant: true });
+        return;
+      }
+      const target = findTargetForDescriptor(descriptor);
+      if (!target) {
+        startDormant(message.mirrorID, descriptor);
+        sendResponse({ ok: true, dormant: true });
+        return;
+      }
+      start(message.mirrorID, target, descriptor.selector || null, descriptor.identity || null);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.type === "PIN_LOCATE_TARGET") {
+      let session = message.mirrorID ? sessions.get(message.mirrorID) : null;
+      if (!message.mirrorID) session = sessions.values().next().value || null;
+      if (!session) {
+        sendResponse({ ok: false });
+        return;
+      }
+      let target = session.target && session.target.isConnected ? session.target : null;
+      if (!target) {
+        const paused = session.pausedTarget?.deref();
+        if (paused && paused.isConnected) target = paused;
+      }
+      if (!target) target = bestReacquireCandidate(session);
+      if (target && session.dormant) reacquire(session);
+      const located = locateTarget(target);
+      if (!located && session.pinnedWindowScroll && typeof window.scrollTo === "function") {
+        window.scrollTo(session.pinnedWindowScroll.x, session.pinnedWindowScroll.y);
+        ensurePageWatcher();
+        scheduleDormantScan(0);
+      }
+      sendResponse({ ok: true, located });
+      return;
+    }
+    if (message.type === "PIN_MIRROR_HOST_PAUSED") {
+      // 主应用断开：暂停页面里的观察器与扫描，保留会话和选择器；重连后的重发指令会重新恢复。
+      for (const session of sessions.values()) {
+        pauseSession(session);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
     if (!["PIN_MIRROR_RESEND", "PIN_MIRROR_STOP", "PIN_MIRROR_INPUT", "PIN_MIRROR_CLICK"].includes(message.type)) return;
     const session = sessions.get(message.mirrorID);
     if (message.type === "PIN_MIRROR_STOP") {
-      if (session && session.target) pauseSession(session);
+      if (session) {
+        if (message.final === true) stopSession(session);
+        else pauseSession(session);
+      }
       sendResponse({ ok: true });
       return;
     }
@@ -1380,10 +1728,22 @@
       return;
     }
     if (message.type === "PIN_MIRROR_RESEND") {
-      if (session.pausedTarget || !session.target) resumeSession(session);
-      else if (session.target.isConnected) sendSnapshot(session);
+      if (session.dormant || session.prePauseDormant) {
+        sendDormantWithLastSnapshot(session);
+        sendResponse({ ok: true, dormant: true });
+        return;
+      }
+      if (session.pausedTarget || !session.target) {
+        const resumed = resumeSession(session);
+        sendResponse(resumed ? { ok: true } : { ok: true, dormant: true });
+        return;
+      }
+      if (session.target.isConnected) sendSnapshot(session);
       else reacquire(session);
-    } else if (message.type === "PIN_MIRROR_INPUT") {
+      sendResponse(session.dormant ? { ok: true, dormant: true } : { ok: true });
+      return;
+    }
+    if (message.type === "PIN_MIRROR_INPUT") {
       handleMirrorInput(session, message.mid, message.input);
     } else if (message.type === "PIN_MIRROR_CLICK") {
       handleMirrorInput(session, message.mid, { kind: kinds.click });
