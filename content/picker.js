@@ -691,10 +691,12 @@
     return bytes;
   }
 
-  function snapshotStorage(storage) {
+  function snapshotStorage(readStorage) {
     const out = {};
     let totalBytes = 0;
     try {
+      const storage = typeof readStorage === "function" ? readStorage() : readStorage;
+      if (!storage) return out;
       for (let i = 0; i < storage.length; i += 1) {
         const key = storage.key(i);
         if (key == null) continue;
@@ -1099,56 +1101,91 @@
     return null;
   }
 
+  // crypto.randomUUID 仅在安全上下文（HTTPS / localhost）暴露；http:// 局域网 IP 等非安全上下文退回 getRandomValues 生成 UUID v4。
+  function generateMirrorID() {
+    if (typeof crypto !== "undefined") {
+      if (typeof crypto.randomUUID === "function") {
+        try { return crypto.randomUUID(); } catch {}
+      }
+      if (typeof crypto.getRandomValues === "function") {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex = "";
+        for (let i = 0; i < 16; i += 1) {
+          hex += bytes[i].toString(16).padStart(2, "0");
+        }
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
+    }
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
   async function commitSelection(anchorElement, initialRect, cropOffsetInElement) {
-    const canonical = resolveCanonicalFeedTarget(anchorElement);
-    const selector = canonical?.selector ?? (anchorElement ? uniqueSelectorFor(anchorElement) : null);
-    const targetURL = canonical?.url ?? location.href;
-    const scrollOffset = canonical?.scrollOffset ?? { x: window.scrollX, y: window.scrollY };
-    const textSnippet = anchorElement ? (anchorElement.innerText || "").trim().slice(0, 80) : null;
-    const chromeBarHeight = Math.max(0, window.outerHeight - window.innerHeight);
+    let payload;
+    let localStorageSnapshot;
+    let sessionStorageSnapshot;
+    let relatedOrigins;
+    let selector;
+    try {
+      const canonical = resolveCanonicalFeedTarget(anchorElement);
+      selector = canonical?.selector ?? (anchorElement ? uniqueSelectorFor(anchorElement) : null);
+      const targetURL = canonical?.url ?? location.href;
+      const scrollOffset = canonical?.scrollOffset ?? { x: window.scrollX, y: window.scrollY };
+      const textSnippet = anchorElement ? (anchorElement.innerText || "").trim().slice(0, 80) : null;
+      const chromeBarHeight = Math.max(0, window.outerHeight - window.innerHeight);
 
-    const anchor = buildIdentity(anchorElement, canonical, selector);
-    const identity = anchor && {
-      ...anchor, version: 2,
-      pageKey: globalThis.__pinIdentity.pageKey(targetURL),
-      viewState: globalThis.__pinIdentity.viewState(anchorElement)
-    };
-    const payload = {
-      url: targetURL,
-      title: document.title || location.hostname,
-      profileID: "default",
-      screenOrigin: {
-        x: Math.round(window.screenX + initialRect.x),
-        y: Math.round(window.screenY + chromeBarHeight + initialRect.y)
-      },
-      target: {
-        selector,
-        viewportSize: { width: window.innerWidth, height: window.innerHeight },
-        scrollOffset,
-        initialRectInViewport: initialRect,
-        cropOffsetInElement: cropOffsetInElement || null,
-        fallback: {
-          tag: anchorElement ? anchorElement.tagName.toLowerCase() : null,
-          textSnippet: textSnippet || null,
-          rectInViewport: anchorElement ? anchorElement.getBoundingClientRect() : initialRect
-        },
-        identity
-      },
-      preferCaptureFallback: false,
-      freezeOnPin: state.freezeMode,
-      // 有镜像模块时，这个元素会被实时镜像到卡片（源标签页开着期间）。
-      mirrorID: anchorElement && window.__peekPinMirror ? crypto.randomUUID() : null
-    };
-
-    // 修正 DOMRect 为纯字段对象，确保 JSON 序列化一致
-    if (payload.target.fallback && payload.target.fallback.rectInViewport) {
-      const fr = payload.target.fallback.rectInViewport;
-      payload.target.fallback.rectInViewport = {
-        x: fr.left ?? fr.x ?? 0,
-        y: fr.top ?? fr.y ?? 0,
-        width: fr.width ?? 0,
-        height: fr.height ?? 0
+      const anchor = buildIdentity(anchorElement, canonical, selector);
+      const identity = anchor && {
+        ...anchor, version: 2,
+        pageKey: globalThis.__pinIdentity.pageKey(targetURL),
+        viewState: globalThis.__pinIdentity.viewState(anchorElement)
       };
+      payload = {
+        url: targetURL,
+        title: document.title || location.hostname,
+        profileID: "default",
+        screenOrigin: {
+          x: Math.round(window.screenX + initialRect.x),
+          y: Math.round(window.screenY + chromeBarHeight + initialRect.y)
+        },
+        target: {
+          selector,
+          viewportSize: { width: window.innerWidth, height: window.innerHeight },
+          scrollOffset,
+          initialRectInViewport: initialRect,
+          cropOffsetInElement: cropOffsetInElement || null,
+          fallback: {
+            tag: anchorElement ? anchorElement.tagName.toLowerCase() : null,
+            textSnippet: textSnippet || null,
+            rectInViewport: anchorElement ? anchorElement.getBoundingClientRect() : initialRect
+          },
+          identity
+        },
+        preferCaptureFallback: false,
+        freezeOnPin: state.freezeMode,
+        // 有镜像模块时，这个元素会被实时镜像到卡片（源标签页开着期间）。
+        mirrorID: anchorElement && window.__peekPinMirror ? generateMirrorID() : null
+      };
+
+      // 修正 DOMRect 为纯字段对象，确保 JSON 序列化一致
+      if (payload.target.fallback && payload.target.fallback.rectInViewport) {
+        const fr = payload.target.fallback.rectInViewport;
+        payload.target.fallback.rectInViewport = {
+          x: fr.left ?? fr.x ?? 0,
+          y: fr.top ?? fr.y ?? 0,
+          width: fr.width ?? 0,
+          height: fr.height ?? 0
+        };
+      }
+      localStorageSnapshot = snapshotStorage(() => window.localStorage);
+      sessionStorageSnapshot = snapshotStorage(() => window.sessionStorage);
+      relatedOrigins = collectRelatedOrigins();
+    } catch (err) {
+      console.warn("[PeekPin] failed to build selection payload:", err);
+      stopPicker(true);
+      return;
     }
 
     let res = null;
@@ -1159,9 +1196,9 @@
         tabID: state.tabID,
         pickID: state.pickID,
         payload,
-        localStorage: snapshotStorage(window.localStorage),
-        sessionStorage: snapshotStorage(window.sessionStorage),
-        relatedOrigins: collectRelatedOrigins()
+        localStorage: localStorageSnapshot,
+        sessionStorage: sessionStorageSnapshot,
+        relatedOrigins
       });
     } catch {
       sendFailed = true;
@@ -1169,8 +1206,13 @@
 
     if (res && res.ok) {
       // 钉住消息先发出去，再发镜像快照：主应用收到快照时卡片多半已经建好（没建好也会先存着）。
-      if (payload.mirrorID) window.__peekPinMirror.start(payload.mirrorID, anchorElement, selector, payload.target.identity);
-      stopPicker(true);
+      try {
+        if (payload.mirrorID) window.__peekPinMirror.start(payload.mirrorID, anchorElement, selector, payload.target.identity);
+      } catch (err) {
+        console.warn("[PeekPin] mirror start failed:", err);
+      } finally {
+        stopPicker(true);
+      }
     } else {
       // sendMessage 异常（例如 SW 被回收）时再通知后台清一次选区记录；明确收到 ok=false 时后台已清完并弹提示。
       stopPicker(sendFailed);

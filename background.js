@@ -1,6 +1,6 @@
 importScripts("content/identity-runtime.js");
 const NATIVE_HOST = "com.peekpin.bridge";
-const EXTENSION_VERSION = "0.1.3";
+const EXTENSION_VERSION = "0.1.5";
 const WEBSITE_URL = "https://peekpin.com";
 const POPUP_PATH = "popup/popup.html";
 // 后台例行重连的最短间隔：主应用没在运行时，宿主会马上退出，不能每次切窗口都试。
