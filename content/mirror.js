@@ -181,7 +181,7 @@
   }
 
   /// 目标节点没换、里面的内容被换成了别的条目（虚拟列表原地复用）：限频核对指纹，对不上就休眠等元素回来。
-  /// 返回 false 表示调用方不要再发补丁。
+  /// 返回 false 表示调用方不要再发补丁。带业务身份（`session.identity`）时始终强制核对，防止虚拟列表复用把错误条目的 patch 推出去。
   function verifyTargetStillPinned(session, { force = false } = {}) {
     if (!identityRules.samePage(session.originURL, location.href) || session.identity || session.itemText != null) force = true;
     const now = Date.now();
@@ -1169,29 +1169,64 @@
     return sheets.length + ":" + n;
   }
 
+  /// 高频 DOM 变动的合并节流窗口（ms）：首包立即发送（保证交互响应与单测即时性），窗口内的爆发改动合批延后一次发送。
+  const MUTATION_THROTTLE_MS = 50;
+
   /// 把这批变化归到「离变化最近、镜像里已有编号」的元素上，去掉被别的包含的，整块重发。
   function onMutations(session, records) {
     if (!session.target || !session.target.isConnected) {
       if (session.target) reacquire(session);
       return;
     }
-    if (!verifyTargetStillPinned(session)) return;
-    const roots = new Set();
+    if (!session.pendingMutationRoots) session.pendingMutationRoots = new Set();
     for (const rec of records) {
       let el = rec.target.nodeType === Node.ELEMENT_NODE
         ? rec.target
         : (rec.target.parentElement || rec.target.host || null);
       while (el && el !== session.target && !mids.has(el)) el = parentAcrossShadow(el);
       if (!el || !isInsideTarget(session.target, el)) el = session.target;
-      roots.add(el);
+      session.pendingMutationRoots.add(el);
     }
+    const now = Date.now();
+    const lastFlush = session.lastMutationFlushAt || 0;
+    if (now - lastFlush >= MUTATION_THROTTLE_MS || typeof setTimeout !== "function") {
+      if (session.mutationTimer && typeof clearTimeout === "function") {
+        clearTimeout(session.mutationTimer);
+        session.mutationTimer = null;
+      }
+      flushPendingMutations(session);
+      return;
+    }
+    if (!session.mutationTimer) {
+      const wait = Math.max(1, MUTATION_THROTTLE_MS - (now - lastFlush));
+      session.mutationTimer = setTimeout(() => {
+        session.mutationTimer = null;
+        if (sessions.get(session.mirrorID) === session && session.target && !session.dormant) {
+          flushPendingMutations(session);
+        }
+      }, wait);
+    }
+  }
+
+  function flushPendingMutations(session) {
+    const roots = session.pendingMutationRoots;
+    if (!roots || roots.size === 0) return;
+    session.pendingMutationRoots = new Set();
+    if (!session.target || !session.target.isConnected) {
+      if (session.target) reacquire(session);
+      return;
+    }
+    if (!verifyTargetStillPinned(session)) return;
+    session.lastMutationFlushAt = Date.now();
     const list = Array.from(roots).filter((el) => {
+      if (!el || !el.isConnected || !isInsideTarget(session.target, el)) return false;
       for (let p = parentAcrossShadow(el); p && isInsideTarget(session.target, p); p = parentAcrossShadow(p)) {
         if (roots.has(p)) return false;
         if (p === session.target) break;
       }
       return true;
     });
+    if (list.length === 0) return;
     const patchedSet = new Set(list);
     if (list.includes(session.target)) {
       session.width = session.target.getBoundingClientRect().width;
@@ -1237,6 +1272,9 @@
     stopPopupWatch(session);
     if (session.fingerprintTimer && typeof clearTimeout === "function") clearTimeout(session.fingerprintTimer);
     session.fingerprintTimer = null;
+    if (session.mutationTimer && typeof clearTimeout === "function") clearTimeout(session.mutationTimer);
+    session.mutationTimer = null;
+    session.pendingMutationRoots = null;
     if (session.canvasTimer && typeof clearInterval === "function") clearInterval(session.canvasTimer);
     session.canvasTimer = null;
     session.hoveredEl = null;
@@ -1272,6 +1310,11 @@
       clearTimeout(session.fingerprintTimer);
     }
     session.fingerprintTimer = null;
+    if (session.mutationTimer && typeof clearTimeout === "function") {
+      clearTimeout(session.mutationTimer);
+    }
+    session.mutationTimer = null;
+    session.pendingMutationRoots = null;
     if (session.canvasTimer && typeof clearInterval === "function") {
       clearInterval(session.canvasTimer);
     }
